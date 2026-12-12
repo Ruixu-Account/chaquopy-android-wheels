@@ -371,15 +371,64 @@ jobs:
           rm -rf python/cmake_modules
           cp -a cpp/cmake_modules python/cmake_modules
 
-          grep -n "^license" python/pyproject.toml || echo "(none)"
+          echo "=== Fix license metadata for PEP 639 ==="
+          echo "--- before: python/ license files ---"
+          ls -la python/LICENSE.txt python/NOTICE.txt 2>&1 || true
+          for f in LICENSE.txt NOTICE.txt; do
+            if [ -L "python/$f" ] || [ ! -f "python/$f" ]; then
+              rm -f "python/$f"
+              cp -f "$f" "python/$f"
+              echo "Copied real $f into python/"
+            else
+              echo "python/$f already a real file"
+            fi
+          done
+          echo "--- after: python/ license files ---"
+          ls -la python/LICENSE.txt python/NOTICE.txt
+
+          echo "--- before: license lines in pyproject.toml ---"
+          grep -nE "^(license|license-files)" python/pyproject.toml || echo "(none)"
+
           python3 - <<'PY'
           import re
           path = "python/pyproject.toml"
           content = open(path).read()
-          new_content = re.sub(r'^license\s*=\s*"([^"]+)"', r'license = {text = "\1"}', content, flags=re.MULTILINE)
-          print("OK: license patched" if new_content != content else "WARN: no license change")
-          open(path, "w").write(new_content)
+
+          # 统一 project.license 为 SPDX 字符串
+          content_new, n = re.subn(
+              r'^license\s*=\s*(?:\{[^}]*\}|"[^"]*")',
+              'license = "Apache-2.0"',
+              content,
+              flags=re.MULTILINE,
+          )
+          if n:
+              content = content_new
+              print(f"OK: license -> SPDX \"Apache-2.0\" (n={n})")
+          else:
+              print("WARN: no top-level license line matched")
+              if "license-files" in content:
+                  if not re.search(r'^license\s*=', content, flags=re.MULTILINE):
+                      content = re.sub(
+                          r'^(\[project\][^\n]*\n)',
+                          r'\1license = "Apache-2.0"\n',
+                          content, count=1, flags=re.MULTILINE,
+                      )
+                      print("OK: license line injected under [project]")
+
+          # 移除旧的 PEP 621 分类器，避免与新许可证字段冲突
+          content = re.sub(
+              r"^\s*['\"]License ::[^'\"]*['\"],?\s*$",
+              "",
+              content,
+              flags=re.MULTILINE,
+          )
+
+          open(path, "w").write(content)
+          print("OK: license metadata fixed for PEP 639")
           PY
+
+          echo "--- after: license lines in pyproject.toml ---"
+          grep -nE "^(license|license-files)" python/pyproject.toml || echo "(none)"
 
           python3 - <<'PY'
           import re
