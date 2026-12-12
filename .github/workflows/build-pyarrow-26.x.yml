@@ -394,7 +394,6 @@ jobs:
           path = "python/pyproject.toml"
           content = open(path).read()
 
-          # 统一 project.license 为 SPDX 字符串
           content_new, n = re.subn(
               r'^license\s*=\s*(?:\{[^}]*\}|"[^"]*")',
               'license = "Apache-2.0"',
@@ -415,7 +414,6 @@ jobs:
                       )
                       print("OK: license line injected under [project]")
 
-          # 移除旧的 PEP 621 分类器，避免与新许可证字段冲突
           content = re.sub(
               r"^\s*['\"]License ::[^'\"]*['\"],?\s*$",
               "",
@@ -605,6 +603,29 @@ jobs:
       - name: Build libarrow C++ (stage 1)
         run: |
           set -euo pipefail
+
+          # === 固定 Stage 1 的 CMake 到 3.31.6，避免 runner 漂移到 4.5.x 导致 Boost source_group 失败 ===
+          python3 -m pip install --quiet "cmake==3.31.6"
+          CM_DIR=$(python3 - <<'PY'
+          import os, cmake
+          cands = []
+          try:
+              cands.append(cmake.CMAKE_BIN_DIR)
+          except Exception:
+              pass
+          cands.append(os.path.join(os.path.dirname(cmake.__file__), "data", "bin"))
+          for c in cands:
+              if c and os.path.isfile(os.path.join(c, "cmake")):
+                  print(c)
+                  break
+          PY
+          )
+          [ -n "$CM_DIR" ] || { echo "FATAL: cannot locate cmake 3.31.6 binary"; exit 1; }
+          export PATH="$CM_DIR:$PATH"
+          which cmake
+          cmake --version
+          # === end 固定 CMake ===
+
           ARROW_HOME=/opt/chaquopy/server/pypi/arrow-install
           BUILD_DIR=/tmp/arrow-cpp-build
           LOG=/tmp/build-arrow-cpp.log
