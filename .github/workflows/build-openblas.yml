@@ -9,11 +9,13 @@ permissions:
 env:
   NDK_VERSION: '27.3.13750724'
   API_LEVEL: '24'
-  OPENBLAS_VERSION: '0.3.29'
+  OPENBLAS_VERSION: '0.3.34'
   OPENBLAS_BUILD: '0'
+  OPENBLAS_DYNAMIC_ARCH: '1'
+  OPENBLAS_DYNAMIC_LIST: 'ARMV8 CORTEXA57 CORTEXA72 CORTEXA76'
   GFORTRAN_PREFIX: /opt/gfortran-toolchain
   GFORTRAN_URL: https://github.com/Ruixu-Account/chaquopy-android-wheels/releases/download/toolchain-gfortran/gfortran-arm64-shared.tar.gz
-  LIBGFORTRAN_REQUIRE: '13.2.0'
+  LIBGFORTRAN_REQUIRE: '>=13.2.0'
 
 jobs:
   build:
@@ -57,7 +59,7 @@ jobs:
           git clone --depth 1 --branch "v${OPENBLAS_VERSION}" \
             https://github.com/OpenMathLib/OpenBLAS.git openblas-src
 
-      - name: Build OpenBLAS (Fortran + LAPACK)
+      - name: Build OpenBLAS (Fortran + LAPACK + DYNAMIC_ARCH)
         env:
           NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
@@ -137,17 +139,29 @@ jobs:
 
           cd openblas-src
 
-          make -j"$(nproc)" TARGET=ARMV8 BINARY=64 HOSTCC=gcc \
-            CC="$CC" FC="$FC" AR="$AR" RANLIB="$RANLIB" \
-            CFLAGS="$CFLAGS" FFLAGS="$FFLAGS" \
-            LDFLAGS="$LDFLAGS" EXTRALIB="$EXTRALIB" \
-            NO_AFFINITY=1 USE_OPENMP=0 libs
+          COMMON_ARGS=(
+            TARGET=ARMV8
+            BINARY=64
+            HOSTCC=gcc
+            CC="$CC"
+            FC="$FC"
+            AR="$AR"
+            RANLIB="$RANLIB"
+            CFLAGS="$CFLAGS"
+            FFLAGS="$FFLAGS"
+            LDFLAGS="$LDFLAGS"
+            EXTRALIB="$EXTRALIB"
+            NO_AFFINITY=1
+            USE_OPENMP=0
+            DYNAMIC_ARCH="$OPENBLAS_DYNAMIC_ARCH"
+            DYNAMIC_LIST="$OPENBLAS_DYNAMIC_LIST"
+          )
 
-          make -j"$(nproc)" TARGET=ARMV8 BINARY=64 HOSTCC=gcc \
-            CC="$CC" FC="$FC" AR="$AR" RANLIB="$RANLIB" \
-            CFLAGS="$CFLAGS" FFLAGS="$FFLAGS" \
-            LDFLAGS="$LDFLAGS" EXTRALIB="$EXTRALIB" \
-            NO_AFFINITY=1 USE_OPENMP=0 shared
+          echo "=== Build args ==="
+          printf '%s\n' "${COMMON_ARGS[@]}"
+
+          make -j"$(nproc)" "${COMMON_ARGS[@]}" libs
+          make -j"$(nproc)" "${COMMON_ARGS[@]}" shared
 
       - name: Fix SONAME and verify alignment
         run: |
@@ -157,7 +171,8 @@ jobs:
           for cand in \
             openblas-src/libopenblas.so \
             openblas-src/libopenblas.so.0 \
-            openblas-src/libopenblas_armv8p-*.so; do
+            openblas-src/libopenblas_armv8p-*.so \
+            openblas-src/libopenblas_dynamic*.so; do
             if [ -e "$cand" ]; then
               SRC="$cand"
               break
@@ -173,6 +188,10 @@ jobs:
           echo "SRC=$SRC -> $(readlink -f "$SRC")"
           cp -L "$SRC" /tmp/libopenblas.so
           patchelf --set-soname libopenblas.so /tmp/libopenblas.so
+
+          echo "=== file info ==="
+          ls -lh /tmp/libopenblas.so
+          file /tmp/libopenblas.so
 
           echo "=== NEEDED / SONAME ==="
           readelf -dW /tmp/libopenblas.so | grep -E 'NEEDED|SONAME' || true
@@ -190,6 +209,14 @@ jobs:
           if readelf -dW /tmp/libopenblas.so | grep -qE 'libquadmath'; then
             echo "::error::unexpected libquadmath dependency"
             exit 1
+          fi
+
+          echo "=== check DYNAMIC_ARCH symbols ==="
+          if strings /tmp/libopenblas.so | grep -qE 'CORTEXA57|CORTEXA72|CORTEXA76'; then
+            echo "✅ DYNAMIC_ARCH core strings found"
+            strings /tmp/libopenblas.so | grep -E 'CORTEXA57|CORTEXA72|CORTEXA76|ARMV8' | sort -u | head -20
+          else
+            echo "WARN: no DYNAMIC_ARCH core strings found, check if DYNAMIC_ARCH was honored"
           fi
 
           echo "✅ SONAME=libopenblas.so, 16KB aligned, no quadmath"
@@ -213,6 +240,9 @@ jobs:
           [ -d openblas-src/include ] && cp -r openblas-src/include/* "$OUT/chaquopy/include/" 2>/dev/null || true
           find openblas-src -maxdepth 3 -name 'cblas.h' -exec cp {} "$OUT/chaquopy/include/" \; 2>/dev/null || true
 
+          echo "=== openblas_config.h dynamic arch ==="
+          grep -E 'OPENBLAS_DYNAMIC_ARCH|OPENBLAS_DYNAMIC_CORE' "$OUT/chaquopy/include/openblas_config.h" || true
+
           ls -lh "$OUT/chaquopy/lib" "$OUT/chaquopy/include"
 
           python3 - <<'PY'
@@ -233,8 +263,8 @@ jobs:
               f"Metadata-Version: 2.1\n"
               f"Name: chaquopy-openblas\n"
               f"Version: {version}\n"
-              f"Summary: OpenBLAS for Android arm64-v8a (16 KB aligned)\n"
-              f"Requires-Dist: chaquopy-libgfortran (=={libgfortran_req})\n"
+              f"Summary: OpenBLAS for Android arm64-v8a (16 KB aligned, DYNAMIC_ARCH)\n"
+              f"Requires-Dist: chaquopy-libgfortran ({libgfortran_req})\n"
           )
           wheel_meta = (
               f"Wheel-Version: 1.0\n"
@@ -291,11 +321,10 @@ jobs:
           assert any(n.endswith(".dist-info/RECORD") for n in names)
           assert not any("libgfortran" in n for n in names), "should not bundle libgfortran"
 
-          # 验证 METADATA 里有 Requires-Dist
           meta_name = [n for n in names if n.endswith(".dist-info/METADATA")][0]
           with zipfile.ZipFile("$WHEEL") as zf:
               meta = zf.read(meta_name).decode()
-          assert "Requires-Dist: chaquopy-libgfortran" in meta, "missing Requires-Dist in METADATA"
+          assert "Requires-Dist: chaquopy-libgfortran (>=13.2.0)" in meta, f"unexpected METADATA: {meta}"
           print("=== METADATA check OK ===")
           print(meta)
           print("wheel structure OK")
