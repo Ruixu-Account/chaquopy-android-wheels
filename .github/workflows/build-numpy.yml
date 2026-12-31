@@ -23,7 +23,7 @@ permissions:
   contents: write
 
 env:
-  OPENBLAS_VERSION: "0.3.29"
+  OPENBLAS_VERSION: "0.3.34"
   OPENBLAS_WHEEL: "chaquopy_openblas-0.3.34-0-py3-none-android_24_arm64_v8a.whl"
   OPENBLAS_URL: "https://github.com/Ruixu-Account/chaquopy-android-wheels/releases/download/latest/chaquopy_openblas-0.3.29-0-py3-none-android_24_arm64_v8a.whl"
   LIBGFORTRAN_VERSION: "13.2.0"
@@ -232,8 +232,8 @@ jobs:
               - pkgconfig 1.5.5
             host:
               - python
-              - chaquopy-libgfortran >=13.2.0
-              - chaquopy-openblas >=0.3.29
+              - chaquopy-libgfortran ${LIBGFORTRAN_VERSION}
+              - chaquopy-openblas ${OPENBLAS_VERSION}
           EOF
 
           echo "=== meta.yaml ==="
