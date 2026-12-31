@@ -1,1 +1,287 @@
+name: Build openblas for android
 
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  NDK_VERSION: '27.3.13750724'
+  API_LEVEL: '24'
+  OPENBLAS_VERSION: '0.3.29'
+  OPENBLAS_BUILD: '0'
+  GFORTRAN_PREFIX: /opt/gfortran-toolchain
+  GFORTRAN_URL: https://github.com/Ruixu-Account/chaquopy-android-wheels/releases/download/toolchain-gfortran/gfortran-arm64-shared.tar.gz
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Setup Android NDK r27c
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+
+      - name: Install patchelf
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y patchelf
+
+      - name: Download gfortran toolchain
+        run: |
+          set -euo pipefail
+          mkdir -p "$GFORTRAN_PREFIX"
+          curl -L --retry 3 --retry-delay 5 -o /tmp/gfortran.tar.gz "$GFORTRAN_URL"
+          tar -xzf /tmp/gfortran.tar.gz -C "$GFORTRAN_PREFIX"
+
+          TOOLCHAIN_LIB="$GFORTRAN_PREFIX/aarch64-linux-android/lib64"
+          [ -s "$TOOLCHAIN_LIB/libgfortran.so.5" ] || {
+            echo "::error::libgfortran.so.5 missing or empty"
+            find "$GFORTRAN_PREFIX" -name 'libgfortran*' -ls || true
+            exit 1
+          }
+          if [ ! -L "$TOOLCHAIN_LIB/libgfortran.so" ] || \
+             [ "$(readlink "$TOOLCHAIN_LIB/libgfortran.so")" != "libgfortran.so.5" ]; then
+            rm -f "$TOOLCHAIN_LIB/libgfortran.so"
+            ln -s libgfortran.so.5 "$TOOLCHAIN_LIB/libgfortran.so"
+          fi
+          "$GFORTRAN_PREFIX/bin/aarch64-linux-android-gfortran" --version | head -1
+
+      - name: Clone OpenBLAS
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "v${OPENBLAS_VERSION}" \
+            https://github.com/OpenMathLib/OpenBLAS.git openblas-src
+
+      - name: Build OpenBLAS (Fortran + LAPACK)
+        env:
+          NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="$NDK_HOME"
+          NDK_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          TOOLCHAIN_BIN="$GFORTRAN_PREFIX/bin"
+          TOOLCHAIN_LIB="$GFORTRAN_PREFIX/aarch64-linux-android/lib64"
+
+          # gfortran specs 硬编码了 /tmp/gcc-tools/as 和 /tmp/gcc-tools/ld，必须重建
+          mkdir -p /tmp/gcc-tools
+
+          cat > /tmp/gcc-tools/as <<'EOF'
+          #!/bin/bash
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          out=""; input=""
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              -o) out="$2"; shift 2 ;;
+              -o*) out="${1#-o}"; shift ;;
+              *.s|*.S) input="$1"; shift ;;
+              *) shift ;;
+            esac
+          done
+          [ -z "$input" ] && { echo "as-wrapper: no input" >&2; exit 1; }
+          [ -z "$out" ] && { echo "as-wrapper: no -o" >&2; exit 1; }
+          if grep -q '\.section.*\.eh_frame,"aw"' "$input" 2>/dev/null; then
+            sed -i -E 's/(\.section[[:space:]]+\.eh_frame),"aw"/\1,"a"/g' "$input"
+          fi
+          if grep -q '\.section.*\.gcc_except_table,"aw"' "$input" 2>/dev/null; then
+            sed -i -E 's/(\.section[[:space:]]+\.gcc_except_table),"aw"/\1,"a"/g' "$input"
+          fi
+          exec "$NDK_BIN/clang" --target=aarch64-linux-android${API_LEVEL:-24} -c -o "$out" "$input"
+          EOF
+          chmod +x /tmp/gcc-tools/as
+
+          cat > /tmp/gcc-tools/ld <<'EOF'
+          #!/bin/bash
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          ARGS=()
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              -maarch64linux|-EL|-EB|-X) shift ;;
+              -V|--version) ARGS+=("-Wl,--version"); shift ;;
+              --build-id=*|--build-id) shift ;;
+              --no-rosegment|--rosegment) shift ;;
+              -z) shift 2 ;;
+              -z*) shift ;;
+              -dynamic-linker) shift 2 ;;
+              -dynamic-linker=*) shift ;;
+              *crt1.o|*crti.o|*crtn.o|*crtbegin.o|*crtbeginS.o|*crtbeginT.o|*crtend.o|*crtendS.o) shift ;;
+              *Scrt1.o|*rcrt1.o|*gcrt1.o|*grcrt1.o|*crtfastmath.o) shift ;;
+              -lgcc_s) shift ;;
+              -lpthread|-lrt|-ldl) shift ;;
+              --soname=*|--version-script=*) ARGS+=("-Wl,$1"); shift ;;
+              *) ARGS+=("$1"); shift ;;
+            esac
+          done
+          exec "$NDK_BIN/clang" --target=aarch64-linux-android${API_LEVEL:-24} \
+            -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 \
+            "${ARGS[@]}"
+          EOF
+          chmod +x /tmp/gcc-tools/ld
+
+          export CC="$NDK_BIN/aarch64-linux-android${API_LEVEL}-clang"
+          export FC="$TOOLCHAIN_BIN/aarch64-linux-android-gfortran"
+          export AR="$NDK_BIN/llvm-ar"
+          export RANLIB="$NDK_BIN/llvm-ranlib"
+          export NM="$NDK_BIN/llvm-nm"
+          export STRIP="$NDK_BIN/llvm-strip"
+          export HOSTCC=gcc
+          export CROSS_SUFFIX="aarch64-linux-android-"
+
+          export CFLAGS="-O2 -fPIC"
+          export FFLAGS="-O2 -fPIC"
+          export LDFLAGS="-L${TOOLCHAIN_LIB} -Wl,-rpath-link,${TOOLCHAIN_LIB} -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
+          export EXTRALIB="-lgfortran -lm"
+
+          cd openblas-src
+
+          make -j"$(nproc)" TARGET=ARMV8 BINARY=64 HOSTCC=gcc \
+            CC="$CC" FC="$FC" AR="$AR" RANLIB="$RANLIB" \
+            CFLAGS="$CFLAGS" FFLAGS="$FFLAGS" \
+            LDFLAGS="$LDFLAGS" EXTRALIB="$EXTRALIB" \
+            NO_AFFINITY=1 USE_OPENMP=0 libs
+
+          make -j"$(nproc)" TARGET=ARMV8 BINARY=64 HOSTCC=gcc \
+            CC="$CC" FC="$FC" AR="$AR" RANLIB="$RANLIB" \
+            CFLAGS="$CFLAGS" FFLAGS="$FFLAGS" \
+            LDFLAGS="$LDFLAGS" EXTRALIB="$EXTRALIB" \
+            NO_AFFINITY=1 USE_OPENMP=0 shared
+
+      - name: Fix SONAME and verify alignment
+        run: |
+          set -euo pipefail
+          SRC=$(find openblas-src -maxdepth 2 -type f -name 'libopenblas.so.0' | head -1 || true)
+          [ -n "$SRC" ] || SRC=$(find openblas-src -maxdepth 2 -type f -name 'libopenblas.so' | head -1 || true)
+          [ -n "$SRC" ] || {
+            echo "::error::libopenblas.so not found"
+            find openblas-src -maxdepth 2 -name 'libopenblas*' -ls || true
+            exit 1
+          }
+
+          cp "$SRC" /tmp/libopenblas.so
+          patchelf --set-soname libopenblas.so /tmp/libopenblas.so
+
+          echo "=== NEEDED / SONAME ==="
+          readelf -dW /tmp/libopenblas.so | grep -E 'NEEDED|SONAME' || true
+
+          echo "=== LOAD Align ==="
+          ALIGNS=$(readelf -lW /tmp/libopenblas.so | awk '$1=="LOAD"{print $NF}' | sort -u)
+          echo "$ALIGNS"
+
+          BAD=$(echo "$ALIGNS" | grep -v '^0x4000$' || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::non-16KB LOAD alignment: $BAD"
+            exit 1
+          fi
+
+          if readelf -dW /tmp/libopenblas.so | grep -qE 'libquadmath'; then
+            echo "::error::unexpected libquadmath dependency"
+            exit 1
+          fi
+
+          echo "✅ SONAME=libopenblas.so, 16KB aligned, no quadmath"
+
+      - name: Pack Chaquopy OpenBLAS wheel
+        run: |
+          set -euo pipefail
+          OUT=/tmp/openblas-wheel
+          rm -rf "$OUT"
+          mkdir -p "$OUT/chaquopy/lib" "$OUT/chaquopy/include"
+
+          cp /tmp/libopenblas.so "$OUT/chaquopy/lib/"
+          cp openblas-src/libopenblas.a "$OUT/chaquopy/lib/" 2>/dev/null || true
+          cp -r openblas-src/include/* "$OUT/chaquopy/include/" 2>/dev/null || true
+          cp openblas-src/cblas.h "$OUT/chaquopy/include/" 2>/dev/null || true
+          cp openblas-src/openblas_config.h "$OUT/chaquopy/include/" 2>/dev/null || true
+
+          python3 - <<'PY'
+          import hashlib, os, pathlib, zipfile
+
+          root = pathlib.Path("/tmp/openblas-wheel")
+          version = os.environ["OPENBLAS_VERSION"]
+          build = os.environ["OPENBLAS_BUILD"]
+          api = os.environ["API_LEVEL"]
+
+          name = "chaquopy_openblas"
+          dist_info = f"{name}-{version}.dist-info"
+          wheel_name = f"{name}-{version}-{build}-py3-none-android_{api}_arm64_v8a.whl"
+          wheel_path = pathlib.Path("/tmp") / wheel_name
+
+          metadata = f"""Metadata-Version: 2.1
+          Name: chaquopy-openblas
+          Version: {version}
+          Summary: OpenBLAS for Android arm64-v8a (16 KB aligned)
+          """
+          wheel_meta = f"""Wheel-Version: 1.0
+          Generator: custom-openblas
+          Root-Is-Purelib: false
+          Tag: py3-none-android_{api}_arm64_v8a
+          """
+
+          dist_dir = root / dist_info
+          dist_dir.mkdir(parents=True, exist_ok=True)
+          (dist_dir / "METADATA").write_text(metadata)
+          (dist_dir / "WHEEL").write_text(wheel_meta)
+
+          records = []
+          for p in sorted(root.rglob("*")):
+              if not p.is_file() or p.name == "RECORD":
+                  continue
+              rel = p.relative_to(root).as_posix()
+              h = hashlib.sha256(p.read_bytes()).hexdigest()
+              size = p.stat().st_size
+              records.append(f"{rel},sha256={h},{size}")
+          records.append(f"{dist_info}/RECORD,,")
+          (dist_dir / "RECORD").write_text("\n".join(records) + "\n")
+
+          if wheel_path.exists():
+              wheel_path.unlink()
+          with zipfile.ZipFile(wheel_path, "w", zipfile.ZIP_DEFLATED) as zf:
+              for p in sorted(root.rglob("*")):
+                  if p.is_file():
+                      zf.write(p, p.relative_to(root).as_posix())
+
+          print(f"Built: {wheel_path}")
+          with zipfile.ZipFile(wheel_path) as zf:
+              for info in zf.infolist():
+                  print(f"  {info.filename}  ({info.file_size} bytes)")
+          PY
+
+      - name: Verify wheel
+        run: |
+          set -euo pipefail
+          WHEEL=$(ls /tmp/chaquopy_openblas-*.whl | head -1)
+          python3 - <<PY
+          import zipfile
+          with zipfile.ZipFile("$WHEEL") as zf:
+              names = set(zf.namelist())
+          required = ["chaquopy/lib/libopenblas.so"]
+          for r in required:
+              assert r in names, f"missing {r}"
+          assert any(n.startswith("chaquopy/include/") for n in names), "missing headers"
+          assert any(n.endswith(".dist-info/METADATA") for n in names)
+          assert any(n.endswith(".dist-info/WHEEL") for n in names)
+          assert any(n.endswith(".dist-info/RECORD") for n in names)
+          # 不内嵌 libgfortran（由 chaquopy_libgfortran wheel 提供）
+          assert not any("libgfortran" in n for n in names), "should not bundle libgfortran"
+          print("wheel structure OK")
+          PY
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaquopy-openblas-wheel
+          path: /tmp/chaquopy_openblas-*.whl
+
+      - name: Upload to GitHub Release (latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: "Latest Builds"
+          body: "Auto-built Android arm64 wheels."
+          files: /tmp/chaquopy_openblas-*.whl
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
