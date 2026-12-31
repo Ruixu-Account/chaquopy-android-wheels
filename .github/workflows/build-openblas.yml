@@ -66,7 +66,6 @@ jobs:
           TOOLCHAIN_BIN="$GFORTRAN_PREFIX/bin"
           TOOLCHAIN_LIB="$GFORTRAN_PREFIX/aarch64-linux-android/lib64"
 
-          # gfortran specs 硬编码了 /tmp/gcc-tools/as 和 /tmp/gcc-tools/ld，必须重建
           mkdir -p /tmp/gcc-tools
 
           cat > /tmp/gcc-tools/as <<'EOF'
@@ -152,15 +151,26 @@ jobs:
       - name: Fix SONAME and verify alignment
         run: |
           set -euo pipefail
-          SRC=$(find openblas-src -maxdepth 2 -type f -name 'libopenblas.so.0' | head -1 || true)
-          [ -n "$SRC" ] || SRC=$(find openblas-src -maxdepth 2 -type f -name 'libopenblas.so' | head -1 || true)
+
+          SRC=""
+          for cand in \
+            openblas-src/libopenblas.so \
+            openblas-src/libopenblas.so.0 \
+            openblas-src/libopenblas_armv8p-*.so; do
+            if [ -e "$cand" ]; then
+              SRC="$cand"
+              break
+            fi
+          done
+
           [ -n "$SRC" ] || {
             echo "::error::libopenblas.so not found"
             find openblas-src -maxdepth 2 -name 'libopenblas*' -ls || true
             exit 1
           }
 
-          cp "$SRC" /tmp/libopenblas.so
+          echo "SRC=$SRC -> $(readlink -f "$SRC")"
+          cp -L "$SRC" /tmp/libopenblas.so
           patchelf --set-soname libopenblas.so /tmp/libopenblas.so
 
           echo "=== NEEDED / SONAME ==="
@@ -190,11 +200,19 @@ jobs:
           rm -rf "$OUT"
           mkdir -p "$OUT/chaquopy/lib" "$OUT/chaquopy/include"
 
-          cp /tmp/libopenblas.so "$OUT/chaquopy/lib/"
-          cp openblas-src/libopenblas.a "$OUT/chaquopy/lib/" 2>/dev/null || true
-          cp -r openblas-src/include/* "$OUT/chaquopy/include/" 2>/dev/null || true
-          cp openblas-src/cblas.h "$OUT/chaquopy/include/" 2>/dev/null || true
-          cp openblas-src/openblas_config.h "$OUT/chaquopy/include/" 2>/dev/null || true
+          cp -L /tmp/libopenblas.so "$OUT/chaquopy/lib/"
+
+          if [ -e openblas-src/libopenblas.a ]; then
+            cp -L openblas-src/libopenblas.a "$OUT/chaquopy/lib/"
+          fi
+
+          for h in cblas.h openblas_config.h f77blas.h; do
+            [ -f "openblas-src/$h" ] && cp "openblas-src/$h" "$OUT/chaquopy/include/"
+          done
+          [ -d openblas-src/include ] && cp -r openblas-src/include/* "$OUT/chaquopy/include/" 2>/dev/null || true
+          find openblas-src -maxdepth 3 -name 'cblas.h' -exec cp {} "$OUT/chaquopy/include/" \; 2>/dev/null || true
+
+          ls -lh "$OUT/chaquopy/lib" "$OUT/chaquopy/include"
 
           python3 - <<'PY'
           import hashlib, os, pathlib, zipfile
@@ -264,7 +282,6 @@ jobs:
           assert any(n.endswith(".dist-info/METADATA") for n in names)
           assert any(n.endswith(".dist-info/WHEEL") for n in names)
           assert any(n.endswith(".dist-info/RECORD") for n in names)
-          # 不内嵌 libgfortran（由 chaquopy_libgfortran wheel 提供）
           assert not any("libgfortran" in n for n in names), "should not bundle libgfortran"
           print("wheel structure OK")
           PY
