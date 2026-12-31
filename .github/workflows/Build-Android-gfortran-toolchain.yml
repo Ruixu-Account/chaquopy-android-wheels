@@ -305,35 +305,6 @@ jobs:
 
           echo "$TARGET_BIN" >> $GITHUB_PATH
 
-      - name: Inject TLS Alignment to GCC runtime libs
-        run: |
-          set -euo pipefail
-          cd "$SRC_DIR/gcc-${GCC_VERSION}"
-          
-          cat > /tmp/inject_tls.py << 'PYEOF'
-          import pathlib
-          
-          pin = "/* Force TLS alignment for Android Bionic */\nstatic __thread __attribute__((aligned(64), used, retain)) volatile char gfortran_tls_aligner[64];\n"
-          
-          p1 = pathlib.Path('libgfortran/libgfortran.h')
-          if p1.exists():
-              s = p1.read_text()
-              if 'gfortran_tls_aligner' not in s:
-                  s = s.replace('#ifndef LIBGFORTRAN_H', '#ifndef LIBGFORTRAN_H\n' + pin)
-                  p1.write_text(s)
-                  print("✅ Injected to libgfortran.h")
-          
-          p2 = pathlib.Path('libquadmath/quadmath.h')
-          if p2.exists():
-              s = p2.read_text()
-              if 'gfortran_tls_aligner' not in s:
-                  s = s.replace('#ifndef QUADMATH_H', '#ifndef QUADMATH_H\n' + pin)
-                  p2.write_text(s)
-                  print("✅ Injected to quadmath.h")
-          PYEOF
-          
-          python3 /tmp/inject_tls.py
-
       - name: Configure GCC
         run: |
           set -euo pipefail
@@ -353,7 +324,7 @@ jobs:
             --enable-shared \
             --disable-threads \
             --disable-libssp \
-            --enable-libquadmath \
+            --disable-libquadmath \
             --disable-libgomp \
             --disable-libatomic \
             --disable-libsanitizer \
@@ -409,7 +380,7 @@ jobs:
             CFLAGS_FOR_TARGET="-g -O2 -fPIC -Wno-error=implicit-function-declaration -Wno-error=vla -include $PREDEF_HEADER" \
             2>&1 | tee /tmp/gcc-build-libgcc.log
 
-      - name: Build target-libgfortran and libquadmath
+      - name: Build target-libgfortran
         if: success()
         run: |
           set -euo pipefail
@@ -427,18 +398,18 @@ jobs:
             sed -i 's/can_build_shared=no/can_build_shared=yes/g' "$LIBTOOL_FILE"
             sed -i 's/build_libtool_libs=no/build_libtool_libs=yes/g' "$LIBTOOL_FILE"
           fi
-          
-          # 同时编译 libgfortran 和 libquadmath
-          make -j"$(nproc)" all-target-libgfortran all-target-libquadmath \
+
+          make -j"$(nproc)" all-target-libgfortran \
             CFLAGS_FOR_TARGET="-g -O2 -fPIC -Wno-error=implicit-function-declaration -Wno-error=vla -include $PREDEF_HEADER" \
             2>&1 | tee /tmp/gcc-build-libgfortran.log
 
           NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-       
+
           LF_A="$BUILD_DIR/aarch64-linux-android/libgfortran/.libs/libgfortran.a"
           LF_SO="$BUILD_DIR/aarch64-linux-android/libgfortran/.libs/libgfortran.so.5"
           if [ -f "$LF_A" ] && [ ! -f "$LF_SO" ]; then
             echo "libtool 依然没生成 .so，直接使用 clang 强行手搓 libgfortran.so.5..."
+            rm -f "$LF_SO"
             "$NDK_BIN/clang" --target=aarch64-linux-android24 -shared -fPIC \
               -Wl,-soname,libgfortran.so.5 \
               -Wl,-z,max-page-size=16384 \
@@ -446,58 +417,59 @@ jobs:
               -lm -o "$LF_SO"
           fi
 
-          LQ_A="$BUILD_DIR/aarch64-linux-android/libquadmath/.libs/libquadmath.a"
-          LQ_SO="$BUILD_DIR/aarch64-linux-android/libquadmath/.libs/libquadmath.so.0"
-          if [ -f "$LQ_A" ] && [ ! -f "$LQ_SO" ]; then
-            echo "libtool 依然没生成 libquadmath.so.0，直接使用 clang 强行手搓..."
-            "$NDK_BIN/clang" --target=aarch64-linux-android24 -shared -fPIC \
-              -Wl,-soname,libquadmath.so.0 \
-              -Wl,-z,max-page-size=16384 \
-              -Wl,--whole-archive "$LQ_A" -Wl,--no-whole-archive \
-              -lm -o "$LQ_SO"
-          fi
-          
+          ls -lh "$BUILD_DIR/aarch64-linux-android/libgfortran/.libs"/libgfortran.so* || true
+
       - name: Install GCC
         if: success()
         run: |
           set -euo pipefail
           cd "$BUILD_DIR"
-          # 安装 gcc, libgcc, libgfortran, libquadmath
-          make install-gcc install-target-libgcc install-target-libgfortran install-target-libquadmath \
+          make install-gcc install-target-libgcc install-target-libgfortran \
             2>&1 | tee /tmp/gcc-install.log
-          
-          # 强行把刚才手搓的 .so 复制到安装目录
-          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
           PREFIX_LIB="$PREFIX/aarch64-linux-android/lib64"
           mkdir -p "$PREFIX_LIB"
-          
-          LF_SO="$BUILD_DIR/aarch64-linux-android/libgfortran/.libs/libgfortran.so.5"
-          LQ_SO="$BUILD_DIR/aarch64-linux-android/libquadmath/.libs/libquadmath.so.0"
-          
-          if [ -f "$LF_SO" ]; then
-            cp -f "$LF_SO" "$PREFIX_LIB/libgfortran.so.5"
-            rm -f "$PREFIX_LIB/libgfortran.so"
-            ln -s "libgfortran.so.5" "$PREFIX_LIB/libgfortran.so"
-            echo "✅ 强制重建 libgfortran.so -> libgfortran.so.5"
-          fi
 
+          REAL_SO=""
+          for cand in \
+            "$BUILD_DIR/aarch64-linux-android/libgfortran/.libs/libgfortran.so.5" \
+            "$BUILD_DIR/aarch64-linux-android/libgfortran/.libs/libgfortran.so.5.0.0" \
+            "$BUILD_DIR/aarch64-linux-android/libgfortran/.libs/libgfortran.so"; do
+            if [ -e "$cand" ]; then
+              REAL_SO=$(readlink -f "$cand")
+              break
+            fi
+          done
+
+          [ -n "$REAL_SO" ] && [ -s "$REAL_SO" ] || {
+            echo "::error::真实 libgfortran.so 未找到"
+            find "$BUILD_DIR" -name 'libgfortran.so*' -ls || true
+            exit 1
+          }
+          echo "REAL_SO=$REAL_SO"
+
+          cp -f "$REAL_SO" "$PREFIX_LIB/libgfortran.so.5"
+          rm -f "$PREFIX_LIB/libgfortran.so"
+          ln -s "libgfortran.so.5" "$PREFIX_LIB/libgfortran.so"
+
+          echo "=== libgfortran.so* ==="
           ls -l "$PREFIX_LIB"/libgfortran.so*
+          file "$PREFIX_LIB/libgfortran.so.5"
+
           [ -L "$PREFIX_LIB/libgfortran.so" ] || {
-          echo "::error::libgfortran.so 不是符号链接"
-          exit 1
+            echo "::error::libgfortran.so 不是符号链接"
+            exit 1
           }
           [ "$(readlink "$PREFIX_LIB/libgfortran.so")" = "libgfortran.so.5" ] || {
             echo "::error::libgfortran.so 指向不对: $(readlink "$PREFIX_LIB/libgfortran.so")"
             exit 1
           }
-          
-          if [ -f "$LQ_SO" ]; then
-            cp -f "$LQ_SO" "$PREFIX_LIB/"
-            "$NDK_BIN/llvm-strip" --strip-unneeded "$PREFIX_LIB/libquadmath.so.0"
-            ln -sf "libquadmath.so.0" "$PREFIX_LIB/libquadmath.so"
-            echo "✅ 强行装入了 libquadmath.so.0"
-          fi
-          
+          [ -s "$PREFIX_LIB/libgfortran.so.5" ] || {
+            echo "::error::libgfortran.so.5 是空的"
+            exit 1
+          }
+          echo "✅ libgfortran.so 软链和 .so.5 都正常"
+
           ls -la "$PREFIX/bin/"
 
       - name: Verify gfortran
@@ -520,29 +492,31 @@ jobs:
             || { echo "::error::输出架构不是 aarch64"; exit 1; }
           echo "✅ 输出架构是 aarch64"
 
-      - name: Verify the output toolchain (Static vs Shared)
+      - name: Verify the output toolchain
         if: success()
         run: |
           set -euo pipefail
-          echo "=== 📦 验货阶段：查看产物是 .a 还是 .so ==="
-          find "$PREFIX" -name "libgfortran*" -o -name "libquadmath*" | xargs ls -lh
+          echo "=== 📦 验货阶段：查看 libgfortran 产物 ==="
+          find "$PREFIX" -name "libgfortran*" -print0 | xargs -0 -r ls -lh
 
           echo "=== 🩻 查看这些文件的真实身份 (file 命令) ==="
-          find "$PREFIX" -name "libgfortran*" -o -name "libquadmath*" | xargs file
+          find "$PREFIX" -name "libgfortran*" -print0 | xargs -0 -r file
 
-          echo "=== 🎯 验尸报告：动态库的 TLS 对齐情况 ==="
+          echo "=== 🎯 验尸报告：动态库的对齐情况 ==="
           NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          
-          SO_FILES=$(find "$PREFIX" -name "*.so*" || true)
+
+          SO_FILES=$(find "$PREFIX" -type f -name "*.so*" || true)
 
           if [ -n "$SO_FILES" ]; then
             for f in $SO_FILES; do
               echo "--- $f ---"
-              "$NDK_BIN/llvm-readelf" -l "$f" | grep TLS || echo "⚠️ 没有找到 TLS 段"
+              "$NDK_BIN/llvm-readelf" -l "$f" | grep -E 'LOAD|TLS' | head -5 || true
+              "$NDK_BIN/llvm-readelf" -d "$f" | grep -E 'NEEDED|SONAME' || true
             done
             echo "✅ 成功找到了动态库 (.so)！"
           else
-            echo "❌ 完蛋，里面只有静态库 (.a)，libtool 依然没有生成 .so！"
+            echo "::error::没有找到 .so，libtool 依然没有生成动态库"
+            exit 1
           fi
 
       - name: Cleanup before pack
@@ -576,6 +550,7 @@ jobs:
           body: |
             Cross gfortran toolchain for Android `aarch64-linux-android`, API ${{ env.API_LEVEL }}.
             Built from GCC ${{ env.GCC_VERSION }} + NDK r27c (${{ env.NDK_VERSION }}).
+            Quadmath disabled (aarch64 native binary128 long double), no TLS injection needed.
           files: /tmp/gfortran-arm64-shared.tar.gz
           make_latest: false
         env:
