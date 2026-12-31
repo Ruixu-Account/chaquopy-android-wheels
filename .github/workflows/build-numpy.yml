@@ -22,6 +22,14 @@ on:
 permissions:
   contents: write
 
+env:
+  OPENBLAS_VERSION: "0.3.29"
+  OPENBLAS_WHEEL: "chaquopy_openblas-0.3.29-0-py3-none-android_24_arm64_v8a.whl"
+  OPENBLAS_URL: "https://github.com/Ruixu-Account/chaquopy-android-wheels/releases/download/latest/chaquopy_openblas-0.3.29-0-py3-none-android_24_arm64_v8a.whl"
+  LIBGFORTRAN_VERSION: "13.2.0"
+  LIBGFORTRAN_WHEEL: "chaquopy_libgfortran-13.2.0-0-py3-none-android_24_arm64_v8a.whl"
+  LIBGFORTRAN_URL: "https://github.com/Ruixu-Account/chaquopy-android-wheels/releases/download/latest/chaquopy_libgfortran-13.2.0-0-py3-none-android_24_arm64_v8a.whl"
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -41,7 +49,7 @@ jobs:
       - name: Install system packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y wget unzip patchelf jq zip ninja-build
+          sudo apt-get install -y wget unzip patchelf jq zip ninja-build file
 
       - name: Clone Chaquopy 17.0.0
         run: |
@@ -143,13 +151,36 @@ jobs:
           zip "$ZIP" jniLibs/arm64-v8a/_sysconfigdata__linux_aarch64-linux-android.py
           unzip -l "$ZIP" | grep sysconfigdata
 
-      - name: Download openblas
+      - name: Download openblas and libgfortran (16KB aligned)
         run: |
+          set -euo pipefail
           DIST_DIR="/opt/chaquopy/server/pypi/dist"
-          mkdir -p "$DIST_DIR/chaquopy-openblas"
-          wget -q "https://chaquo.com/pypi-13.1/chaquopy-openblas/chaquopy_openblas-0.2.20-5-py3-none-android_21_arm64_v8a.whl" \
-            -O "$DIST_DIR/chaquopy-openblas/chaquopy_openblas-0.2.20-5-py3-none-android_21_arm64_v8a.whl"
+          mkdir -p "$DIST_DIR/chaquopy-openblas" "$DIST_DIR/chaquopy-libgfortran"
+
+          wget -q --tries=3 --timeout=300 "${OPENBLAS_URL}" \
+            -O "$DIST_DIR/chaquopy-openblas/${OPENBLAS_WHEEL}"
+          wget -q --tries=3 --timeout=300 "${LIBGFORTRAN_URL}" \
+            -O "$DIST_DIR/chaquopy-libgfortran/${LIBGFORTRAN_WHEEL}"
+
           ls -la "$DIST_DIR/chaquopy-openblas/"
+          ls -la "$DIST_DIR/chaquopy-libgfortran/"
+
+          echo "=== sanity check downloaded wheels ==="
+          rm -rf /tmp/ob-check /tmp/gf-check
+          mkdir -p /tmp/ob-check /tmp/gf-check
+          unzip -q "$DIST_DIR/chaquopy-openblas/${OPENBLAS_WHEEL}" -d /tmp/ob-check
+          unzip -q "$DIST_DIR/chaquopy-libgfortran/${LIBGFORTRAN_WHEEL}" -d /tmp/gf-check
+
+          for f in $(find /tmp/ob-check /tmp/gf-check -name '*.so' -o -name '*.so.*' | grep -E 'libopenblas|libgfortran' || true); do
+            echo "--- $f ---"
+            readelf -dW "$f" | grep -E 'NEEDED|SONAME' || true
+            ALIGNS=$(readelf -lW "$f" | awk '$1=="LOAD"{print $NF}' | sort -u)
+            echo "LOAD Align: $ALIGNS"
+            if echo "$ALIGNS" | grep -qv '^0x4000$'; then
+              echo "::error::wheel lib not 16KB aligned: $f"
+              exit 1
+            fi
+          done
 
       - name: Write cross file
         run: |
@@ -174,6 +205,8 @@ jobs:
           [built-in options]
           c_args = ['-D__BIONIC_NO_PAGE_SIZE_MACRO']
           cpp_args = ['-D__BIONIC_NO_PAGE_SIZE_MACRO']
+          c_link_args = ['-Wl,-z,max-page-size=16384', '-Wl,-z,common-page-size=16384']
+          cpp_link_args = ['-Wl,-z,max-page-size=16384', '-Wl,-z,common-page-size=16384']
           EOF
           echo "=== cross file 内容 ==="
           cat /tmp/android-arm64.ini
@@ -199,7 +232,8 @@ jobs:
               - pkgconfig 1.5.5
             host:
               - python
-              - chaquopy-openblas 0.2.20
+              - chaquopy-libgfortran 13.2.0
+              - chaquopy-openblas 0.3.29
           EOF
 
           echo "=== meta.yaml ==="
@@ -207,6 +241,7 @@ jobs:
 
       - name: Build numpy
         run: |
+          set -euo pipefail
           echo "=== cross file 检查 ==="
           ls -la /tmp/android-arm64.ini
 
@@ -217,6 +252,63 @@ jobs:
             /opt/chaquopy/server/pypi/packages/astrbot-numpy 2>&1 | tee /tmp/build-numpy.log
           echo "=== last 80 lines ==="
           tail -80 /tmp/build-numpy.log
+
+      - name: Verify 16KB alignment and NEEDED
+        if: success()
+        run: |
+          set -euo pipefail
+          PYPI_DIST="/opt/chaquopy/server/pypi/dist/numpy"
+          WHEEL=$(find "$PYPI_DIST" -name "*android_*.whl" | head -1)
+          [ -n "$WHEEL" ] || { echo "::error::numpy wheel not found"; exit 1; }
+          echo "Analyzing: $WHEEL"
+
+          rm -rf /tmp/numpy-check
+          mkdir -p /tmp/numpy-check
+          unzip -q "$WHEEL" -d /tmp/numpy-check
+
+          echo "=== NEEDED / SONAME for .so ==="
+          find /tmp/numpy-check -name '*.so' -type f -exec sh -c '
+            for so; do
+              echo "--- $so ---"
+              readelf -d "$so" | grep -E "NEEDED|SONAME" || true
+            done
+          ' _ {} \;
+
+          echo "=== 16KB alignment check for ALL .so ==="
+          BAD=0
+          while IFS= read -r f; do
+            [ -f "$f" ] || continue
+            aligns=$(readelf -lW "$f" 2>/dev/null | awk '$1=="LOAD"{print $NF}' | sort -u | tr '\n' ' ' | sed 's/ $//')
+            if [ -z "$aligns" ]; then
+              echo "⚠️  ${f#/tmp/numpy-check/} readelf failed"
+              BAD=1
+            elif [ "$aligns" != "0x4000" ]; then
+              echo "❌ ${f#/tmp/numpy-check/} -> $aligns"
+              BAD=1
+            else
+              echo "✅ ${f#/tmp/numpy-check/} -> 0x4000 (16KB)"
+            fi
+          done < <(find /tmp/numpy-check -name '*.so' -type f | sort)
+
+          if [ "$BAD" -ne 0 ]; then
+            echo "::error::Some numpy .so files are not 16KB aligned"
+            exit 1
+          fi
+
+          echo "=== Check forbidden NEEDED ==="
+          if find /tmp/numpy-check -name '*.so' -type f -exec sh -c '
+            readelf -d "$1" 2>/dev/null | grep -E "NEEDED.*(libgfortran\.so\.3|libquadmath)"
+          ' _ {} \; | grep .; then
+            echo "::error::Found forbidden dependency in numpy wheel"
+            exit 1
+          fi
+
+          echo "=== NEEDED libopenblas / libgfortran check ==="
+          find /tmp/numpy-check -name '*.so' -type f -exec sh -c '
+            readelf -d "$1" 2>/dev/null | grep -E "NEEDED.*(libopenblas|libgfortran)"
+          ' _ {} \; || true
+
+          echo "✅ numpy .so files are 16KB aligned"
 
       - name: List built wheels
         if: always()
