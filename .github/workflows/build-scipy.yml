@@ -103,9 +103,6 @@ jobs:
             fi
           fi
 
-      # ============================================================
-      # 兼容头 1：SciPy 复数垫片（只给 .c 文件注入）
-      # ============================================================
       - name: Create scipy complex compat header
         run: |
           set -euo pipefail
@@ -146,9 +143,6 @@ jobs:
           #endif /* SCIPY_ANDROID_COMPLEX_COMPAT_H */
           EOF
 
-      # ============================================================
-      # 兼容头 2：pthread affinity 垫片（只给 .cc/.cpp/.cxx 注入）
-      # ============================================================
       - name: Create pthread affinity compat header
         run: |
           set -euo pipefail
@@ -180,7 +174,7 @@ jobs:
           #endif /* SCIPY_ANDROID_PTHREAD_AFFINITY_COMPAT_H */
           EOF
 
-      - name: Create C compiler wrapper
+      - name: Create C compiler wrapper (filter --start/--end-group)
         run: |
           set -euo pipefail
           NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -198,15 +192,26 @@ jobs:
             esac
           done
 
+          filtered=()
+          for arg in "\$@"; do
+            case "\$arg" in
+              -Wl,--start-group|-Wl,--end-group)
+                ;;
+              *)
+                filtered+=("\$arg")
+                ;;
+            esac
+          done
+
           if \$is_c; then
-            exec "\$REAL_CLANG" -include /tmp/scipy-complex-compat.h "\$@"
+            exec "\$REAL_CLANG" -include /tmp/scipy-complex-compat.h "\${filtered[@]}"
           else
-            exec "\$REAL_CLANG" "\$@"
+            exec "\$REAL_CLANG" "\${filtered[@]}"
           fi
           EOF
           chmod +x "$WRAP/aarch64-linux-android${ANDROID_API_LEVEL}-clang"
 
-      - name: Create C++ compiler wrapper
+      - name: Create C++ compiler wrapper (filter --start/--end-group)
         run: |
           set -euo pipefail
           NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -224,17 +229,25 @@ jobs:
             esac
           done
 
+          filtered=()
+          for arg in "\$@"; do
+            case "\$arg" in
+              -Wl,--start-group|-Wl,--end-group)
+                ;;
+              *)
+                filtered+=("\$arg")
+                ;;
+            esac
+          done
+
           if \$is_cxx; then
-            exec "\$REAL_CLANG" -include /tmp/scipy-pthread-affinity-compat.h "\$@"
+            exec "\$REAL_CLANG" -include /tmp/scipy-pthread-affinity-compat.h "\${filtered[@]}"
           else
-            exec "\$REAL_CLANG" "\$@"
+            exec "\$REAL_CLANG" "\${filtered[@]}"
           fi
           EOF
           chmod +x "$WRAP/aarch64-linux-android${ANDROID_API_LEVEL}-clang++"
 
-      # ============================================================
-      # ld / as wrapper（关键：ld wrapper 里也补 16KB 对齐标志）
-      # ============================================================
       - name: Recreate ld/as wrappers for gfortran toolchain
         run: |
           set -euo pipefail
