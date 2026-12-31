@@ -38,8 +38,23 @@ jobs:
       - name: Install system packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y wget unzip patchelf jq zip ninja-build swig cmake binutils file
+          sudo apt-get install -y wget unzip patchelf jq zip ninja-build swig binutils file
           which patchelf && patchelf --version
+
+      - name: Install pinned CMake (stage 1)
+        run: |
+          set -euo pipefail
+          CMAKE_VER="3.31.6"
+          CMAKE_DIR="/opt/cmake-${CMAKE_VER}"
+          if [ ! -x "${CMAKE_DIR}/bin/cmake" ]; then
+            sudo mkdir -p "$CMAKE_DIR"
+            cd /tmp
+            wget -q "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VER}/cmake-${CMAKE_VER}-linux-x86_64.tar.gz" -O cmake.tar.gz
+            sudo tar -xzf cmake.tar.gz -C "$CMAKE_DIR" --strip-components=1
+          fi
+          echo "${CMAKE_DIR}/bin" >> $GITHUB_PATH
+          echo "STAGE1_CMAKE=${CMAKE_DIR}/bin/cmake" >> $GITHUB_ENV
+          "${CMAKE_DIR}/bin/cmake" --version
 
       - name: Clone Chaquopy 17.0.0
         run: |
@@ -64,6 +79,9 @@ jobs:
         run: |
           set -euo pipefail
           HOST_PY=$(command -v python3.12)
+          echo "HOST_PY=$HOST_PY"
+          "$HOST_PY" --version
+          "$HOST_PY" -c "import sys, platform; print('sys.executable =', sys.executable); print('sys.version =', sys.version); print('arch =', platform.machine())"
           "$HOST_PY" -m pip install --quiet "cython>=3.1" "setuptools_scm[toml]>=8"
           "$HOST_PY" -c "import Cython; print('Cython version:', Cython.__version__)"
 
@@ -87,10 +105,11 @@ jobs:
           new3 = '''            py_include = f"{self.host_env}/chaquopy/include/python{self.python}"
                       py_lib = f"{self.host_env}/chaquopy/lib/libpython{self.python}.so"
                       py_lib_dir = f"{self.host_env}/chaquopy/lib"
-                      import os, sys, glob, shutil, subprocess
+                      import os, sys, platform, glob, shutil, subprocess
                       host_python = sys.executable
-                      hp = "/opt/hostedtoolcache/Python/3.12.15/x64/bin/python3.12"
-                      if os.path.exists(hp): host_python = hp
+                      print(f"[DBG] host_python = {host_python}")
+                      print(f"[DBG] host_arch = {platform.machine()}")
+                      print(f"[DBG] host_pyver = {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
 
                       numpy_include = "/opt/chaquopy/server/pypi/numpy-include/numpy/_core/include"
                       arrow_prefix = "/opt/chaquopy/server/pypi/arrow-install"
@@ -270,7 +289,7 @@ jobs:
           open(p, "w").write(src)
           print("=== patches applied ===")
           PATCH_EOF
-          python3 /tmp/patch_bw.py
+          python3.12 /tmp/patch_bw.py
           wc -l /tmp/patch_bw.py
 
       - name: Patch Chaquopy compiler-wrapper.py (extend whitelist)
@@ -382,21 +401,28 @@ jobs:
           open(path, "w").write(new_content)
           PY
 
-          python3 - <<'PY'
-          import re
+          python3.12 - <<'PY'
+          import re, sys
           path = "python/CMakeLists.txt"
           content = open(path).read()
           content = content.replace('../cpp/cmake_modules', 'cmake_modules')
           content = content.replace('${CMAKE_SOURCE_DIR}/../cpp/cmake_modules', '${CMAKE_SOURCE_DIR}/cmake_modules')
           content = content.replace('${CMAKE_CURRENT_SOURCE_DIR}/../cpp/cmake_modules', '${CMAKE_CURRENT_SOURCE_DIR}/cmake_modules')
 
+          host_python = sys.executable
+          host_py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+          print(f"[DBG] host_python = {host_python}")
+          print(f"[DBG] host_py_ver = {host_py_ver}")
+
           old_alt = 'find_package(Python3Alt REQUIRED)'
-          new_alt = '''set(Python3_NumPy_INCLUDE_DIR "/opt/chaquopy/server/pypi/numpy-include/numpy/_core/include")
-          set(Python3_NumPy_INCLUDE_DIRS "/opt/chaquopy/server/pypi/numpy-include/numpy/_core/include")
-          set(Python3_NumPy_VERSION "2.5.3")
-          set(Python3_VERSION "3.12.12")
-          set(Python3_EXECUTABLE "/opt/hostedtoolcache/Python/3.12.15/x64/bin/python3.12")
-          set(Cython_VERSION "3.1.0")'''
+          new_alt = (
+              'set(Python3_NumPy_INCLUDE_DIR "/opt/chaquopy/server/pypi/numpy-include/numpy/_core/include")\n'
+              'set(Python3_NumPy_INCLUDE_DIRS "/opt/chaquopy/server/pypi/numpy-include/numpy/_core/include")\n'
+              'set(Python3_NumPy_VERSION "2.5.3")\n'
+              f'set(Python3_VERSION "{host_py_ver}")\n'
+              f'set(Python3_EXECUTABLE "{host_python}")\n'
+              'set(Cython_VERSION "3.1.0")'
+          )
           if old_alt in content:
               content = content.replace(old_alt, new_alt, 1)
               print("OK: replaced find_package(Python3Alt)")
@@ -563,6 +589,9 @@ jobs:
           TOOLCHAIN="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
           SYSROOT="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
           [ -f "$TOOLCHAIN" ] || { echo "FATAL: NDK toolchain missing"; exit 1; }
+          [ -x "$STAGE1_CMAKE" ] || { echo "FATAL: STAGE1_CMAKE missing: $STAGE1_CMAKE"; exit 1; }
+          "$STAGE1_CMAKE" --version
+
           ZLIB_INC=""
           ZLIB_LIB=""
           for p in "$SYSROOT/usr/include/zlib.h"; do
@@ -580,7 +609,7 @@ jobs:
           mkdir -p "$ARROW_HOME" "$BUILD_DIR"
           cd /tmp/arrow-src/cpp
           set +e
-          cmake -B "$BUILD_DIR" -S . -G Ninja \
+          "$STAGE1_CMAKE" -B "$BUILD_DIR" -S . -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DANDROID_STL=c++_shared \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$ARROW_HOME" \
@@ -612,7 +641,7 @@ jobs:
             exit 1
           fi
           set +e
-          cmake --build "$BUILD_DIR" --target install -j4 2>&1 | tee -a "$LOG"
+          "$STAGE1_CMAKE" --build "$BUILD_DIR" --target install -j4 2>&1 | tee -a "$LOG"
           BUILD_RC=${PIPESTATUS[0]}
           set -e
           echo ""
