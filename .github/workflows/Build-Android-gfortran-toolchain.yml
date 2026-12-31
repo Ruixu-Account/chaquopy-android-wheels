@@ -475,11 +475,21 @@ jobs:
           LQ_SO="$BUILD_DIR/aarch64-linux-android/libquadmath/.libs/libquadmath.so.0"
           
           if [ -f "$LF_SO" ]; then
-            cp -f "$LF_SO" "$PREFIX_LIB/"
-            "$NDK_BIN/llvm-strip" --strip-unneeded "$PREFIX_LIB/libgfortran.so.5"
-            ln -sf "libgfortran.so.5" "$PREFIX_LIB/libgfortran.so"
-            echo "✅ 强行装入了 libgfortran.so.5"
+            cp -f "$LF_SO" "$PREFIX_LIB/libgfortran.so.5"
+            rm -f "$PREFIX_LIB/libgfortran.so"
+            ln -s "libgfortran.so.5" "$PREFIX_LIB/libgfortran.so"
+            echo "✅ 强制重建 libgfortran.so -> libgfortran.so.5"
           fi
+
+          ls -l "$PREFIX_LIB"/libgfortran.so*
+          [ -L "$PREFIX_LIB/libgfortran.so" ] || {
+          echo "::error::libgfortran.so 不是符号链接"
+          exit 1
+          }
+          [ "$(readlink "$PREFIX_LIB/libgfortran.so")" = "libgfortran.so.5" ] || {
+            echo "::error::libgfortran.so 指向不对: $(readlink "$PREFIX_LIB/libgfortran.so")"
+            exit 1
+          }
           
           if [ -f "$LQ_SO" ]; then
             cp -f "$LQ_SO" "$PREFIX_LIB/"
