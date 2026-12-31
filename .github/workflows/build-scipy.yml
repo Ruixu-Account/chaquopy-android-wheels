@@ -562,8 +562,8 @@ jobs:
             host:
               - python
               - numpy 2.5.3
-              - chaquopy-libgfortran ${LIBGFORTRAN_VERSION}
-              - chaquopy-openblas ${OPENBLAS_VERSION}
+              - chaquopy-libgfortran >=${LIBGFORTRAN_VERSION}
+              - chaquopy-openblas >=${OPENBLAS_VERSION}
           EOF
 
           cd "$PYPI_DIR"
