@@ -25,9 +25,16 @@ env:
   NDK_VERSION: "27.3.13750724"
   ANDROID_API_LEVEL: "24"
   TARGET: aarch64-linux-android
-  GFORTRAN_URL: "https://github.com/Ruixu-Account/chaquopy-android-wheels/releases/download/toolchain-gfortran/gfortran-arm64.tar.gz"
-  LIBGFORTRAN_URL: "https://chaquo.com/pypi-13.1/chaquopy-libgfortran/chaquopy_libgfortran-4.9-0-py3-none-android_21_arm64_v8a.whl"
-  OPENBLAS_URL: "https://chaquo.com/pypi-13.1/chaquopy-openblas/chaquopy_openblas-0.2.20-5-py3-none-android_21_arm64_v8a.whl"
+  GFORTRAN_URL: "https://github.com/Ruixu-Account/chaquopy-android-wheels/releases/download/toolchain-gfortran/gfortran-arm64-shared.tar.gz"
+
+  LIBGFORTRAN_VERSION: "13.2.0"
+  LIBGFORTRAN_WHEEL: "chaquopy_libgfortran-13.2.0-0-py3-none-android_24_arm64_v8a.whl"
+  LIBGFORTRAN_URL: "https://github.com/Ruixu-Account/chaquopy-android-wheels/releases/download/latest/chaquopy_libgfortran-13.2.0-0-py3-none-android_24_arm64_v8a.whl"
+
+  OPENBLAS_VERSION: "0.3.29"
+  OPENBLAS_WHEEL: "chaquopy_openblas-0.3.29-0-py3-none-android_24_arm64_v8a.whl"
+  OPENBLAS_URL: "https://github.com/Ruixu-Account/chaquopy-android-wheels/releases/download/latest/chaquopy_openblas-0.3.29-0-py3-none-android_24_arm64_v8a.whl"
+
   NUMPY_URL: "https://github.com/Ruixu-Account/chaquopy-android-wheels/releases/download/latest/numpy-2.5.3-0-cp312-cp312-android_24_arm64_v8a.whl"
   NUMPY_FILENAME: "numpy-2.5.3-0-cp312-cp312-android_24_arm64_v8a.whl"
 
@@ -70,16 +77,34 @@ jobs:
       - name: Download and extract gfortran toolchain
         run: |
           set -euo pipefail
+          rm -rf /opt/android-gfortran
           mkdir -p /opt/android-gfortran
           wget -q --tries=3 --timeout=300 "${GFORTRAN_URL}" -O /tmp/gfortran.tar.gz
-          tar -xzf /tmp/gfortran.tar.gz -C /opt/android-gfortran --strip-components=1
+          tar -xzf /tmp/gfortran.tar.gz -C /opt/android-gfortran
+
+          GFC="/opt/android-gfortran/bin/aarch64-linux-android-gfortran"
+          if [ ! -x "$GFC" ]; then
+            FOUND=$(find /opt/android-gfortran -maxdepth 5 -name 'aarch64-linux-android-gfortran' -type f | head -1 || true)
+            [ -n "$FOUND" ] || { echo "::error::gfortran not found"; exit 1; }
+            PREFIX_DIR=$(dirname "$(dirname "$FOUND")")
+            cp -a "$PREFIX_DIR"/. /opt/android-gfortran/
+            GFC="/opt/android-gfortran/bin/aarch64-linux-android-gfortran"
+          fi
           echo "/opt/android-gfortran/bin" >> $GITHUB_PATH
-          /opt/android-gfortran/bin/aarch64-linux-android-gfortran --version | head -1
+          "$GFC" --version | head -1
+
+          TOOLCHAIN_LIB="/opt/android-gfortran/aarch64-linux-android/lib64"
+          ls -l "$TOOLCHAIN_LIB"/libgfortran.so* || true
+          if [ -s "$TOOLCHAIN_LIB/libgfortran.so.5" ]; then
+            if [ ! -L "$TOOLCHAIN_LIB/libgfortran.so" ] || \
+               [ "$(readlink "$TOOLCHAIN_LIB/libgfortran.so")" != "libgfortran.so.5" ]; then
+              rm -f "$TOOLCHAIN_LIB/libgfortran.so"
+              ln -s libgfortran.so.5 "$TOOLCHAIN_LIB/libgfortran.so"
+            fi
+          fi
 
       # ============================================================
       # 兼容头 1：SciPy 复数垫片（只给 .c 文件注入）
-      # 关键：不 include 任何标准头文件，用 _Complex 关键字 + __builtin_*，
-      # 避免 <complex.h> 的 I/complex 宏污染 unuran 等第三方代码。
       # ============================================================
       - name: Create scipy complex compat header
         run: |
@@ -123,8 +148,6 @@ jobs:
 
       # ============================================================
       # 兼容头 2：pthread affinity 垫片（只给 .cc/.cpp/.cxx 注入）
-      # bionic 没有 glibc 的 pthread_getaffinity_np/setaffinity_np，
-      # 用 pthread_gettid_np + sched_get/setaffinity 实现。
       # ============================================================
       - name: Create pthread affinity compat header
         run: |
@@ -157,9 +180,6 @@ jobs:
           #endif /* SCIPY_ANDROID_PTHREAD_AFFINITY_COMPAT_H */
           EOF
 
-      # ============================================================
-      # C 编译器 wrapper：只对 .c 文件注入 complex shim
-      # ============================================================
       - name: Create C compiler wrapper
         run: |
           set -euo pipefail
@@ -186,10 +206,6 @@ jobs:
           EOF
           chmod +x "$WRAP/aarch64-linux-android${ANDROID_API_LEVEL}-clang"
 
-      # ============================================================
-      # C++ 编译器 wrapper：只对 .cc/.cpp/.cxx 文件注入 pthread affinity shim
-      # 注意：不注入 complex shim，避免 C 的 complex/I 宏污染 std::complex
-      # ============================================================
       - name: Create C++ compiler wrapper
         run: |
           set -euo pipefail
@@ -217,7 +233,7 @@ jobs:
           chmod +x "$WRAP/aarch64-linux-android${ANDROID_API_LEVEL}-clang++"
 
       # ============================================================
-      # ld / as wrapper
+      # ld / as wrapper（关键：ld wrapper 里也补 16KB 对齐标志）
       # ============================================================
       - name: Recreate ld/as wrappers for gfortran toolchain
         run: |
@@ -267,7 +283,9 @@ jobs:
                 shift ;;
             esac
           done
-          exec "${NDK_BIN}/clang" --target=aarch64-linux-android${ANDROID_API_LEVEL} "\${ARGS[@]}"
+          exec "${NDK_BIN}/clang" --target=aarch64-linux-android${ANDROID_API_LEVEL} \
+            -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 \
+            "\${ARGS[@]}"
           EOF
           chmod +x "$WRAP/ld"
 
@@ -302,13 +320,27 @@ jobs:
       - name: Download Chaquopy prebuilt dependencies
         run: |
           set -euo pipefail
+          rm -rf /opt/chaquopy-deps
           mkdir -p /opt/chaquopy-deps/libgfortran
           mkdir -p /opt/chaquopy-deps/openblas
-          wget -q "${LIBGFORTRAN_URL}" -O /tmp/libgfortran.whl
-          wget -q "${OPENBLAS_URL}" -O /tmp/openblas.whl
+          wget -q --tries=3 --timeout=300 "${LIBGFORTRAN_URL}" -O /tmp/libgfortran.whl
+          wget -q --tries=3 --timeout=300 "${OPENBLAS_URL}" -O /tmp/openblas.whl
           unzip -q /tmp/libgfortran.whl -d /opt/chaquopy-deps/libgfortran
           unzip -q /tmp/openblas.whl -d /opt/chaquopy-deps/openblas
           find /opt/chaquopy-deps/openblas -type f -exec ls -la {} \;
+          find /opt/chaquopy-deps/libgfortran -type f -exec ls -la {} \;
+
+          echo "=== sanity check prebuilt .so 16KB alignment ==="
+          for f in $(find /opt/chaquopy-deps -name '*.so' -o -name '*.so.*' | grep -E 'libopenblas|libgfortran' || true); do
+            echo "--- $f ---"
+            readelf -dW "$f" | grep -E 'NEEDED|SONAME' || true
+            ALIGNS=$(readelf -lW "$f" | awk '$1=="LOAD"{print $NF}' | sort -u)
+            echo "LOAD Align: $ALIGNS"
+            if echo "$ALIGNS" | grep -qv '^0x4000$'; then
+              echo "::error::prebuilt $f is not 16KB aligned"
+              exit 1
+            fi
+          done
 
       - name: Clone Chaquopy ${{ env.CHAQUOPY_VERSION }}
         run: |
@@ -386,15 +418,13 @@ jobs:
           fi
 
           mkdir -p "$PYPI_DIST/chaquopy-libgfortran"
-          LIBGFORTRAN_WHEEL="chaquopy_libgfortran-4.9-0-py3-none-android_21_arm64_v8a.whl"
-          if [ ! -f "$PYPI_DIST/chaquopy-libgfortran/$LIBGFORTRAN_WHEEL" ]; then
-            wget -q "${LIBGFORTRAN_URL}" -O "$PYPI_DIST/chaquopy-libgfortran/$LIBGFORTRAN_WHEEL"
+          if [ ! -f "$PYPI_DIST/chaquopy-libgfortran/${LIBGFORTRAN_WHEEL}" ]; then
+            wget -q --tries=3 --timeout=300 "${LIBGFORTRAN_URL}" -O "$PYPI_DIST/chaquopy-libgfortran/${LIBGFORTRAN_WHEEL}"
           fi
 
           mkdir -p "$PYPI_DIST/chaquopy-openblas"
-          OPENBLAS_WHEEL="chaquopy_openblas-0.2.20-5-py3-none-android_21_arm64_v8a.whl"
-          if [ ! -f "$PYPI_DIST/chaquopy-openblas/$OPENBLAS_WHEEL" ]; then
-            wget -q "${OPENBLAS_URL}" -O "$PYPI_DIST/chaquopy-openblas/$OPENBLAS_WHEEL"
+          if [ ! -f "$PYPI_DIST/chaquopy-openblas/${OPENBLAS_WHEEL}" ]; then
+            wget -q --tries=3 --timeout=300 "${OPENBLAS_URL}" -O "$PYPI_DIST/chaquopy-openblas/${OPENBLAS_WHEEL}"
           fi
 
       - name: Create numpy-config shim for SciPy's meson
@@ -425,15 +455,16 @@ jobs:
           cat > /tmp/pkgconfig-shim/pkg-config <<'SCRIPT'
           #!/bin/bash
           OPENBLAS_LIB="/opt/chaquopy-deps/openblas/chaquopy/lib"
+          OPENBLAS_INC="/opt/chaquopy-deps/openblas/chaquopy/include"
           ALL="$*"
           if [[ "$ALL" == *openblas* ]] || [[ "$ALL" == *OpenBLAS* ]]; then
             case "$ALL" in
-              *"--modversion"*) echo "0.2.20"; exit 0 ;;
-              *"--cflags"*)     exit 0 ;;
+              *"--modversion"*) echo "0.3.29"; exit 0 ;;
+              *"--cflags"*)     echo "-I${OPENBLAS_INC}"; exit 0 ;;
               *"--libs"*)       echo "-L${OPENBLAS_LIB} -lopenblas"; exit 0 ;;
               *"--exists"*)     exit 0 ;;
               *"--variable=libdir"*)     echo "${OPENBLAS_LIB}"; exit 0 ;;
-              *"--variable=includedir"*) echo "/opt/chaquopy-deps/openblas/chaquopy/include"; exit 0 ;;
+              *"--variable=includedir"*) echo "${OPENBLAS_INC}"; exit 0 ;;
               *"--variable=prefix"*)     echo "/opt/chaquopy-deps/openblas/chaquopy"; exit 0 ;;
               *"--variable=pcfiledir"*)  echo "/tmp/pkgconfig-shim"; exit 0 ;;
               *) exit 0 ;;
@@ -483,6 +514,9 @@ jobs:
           [built-in options]
           c_args = ['-D__BIONIC_NO_PAGE_SIZE_MACRO']
           cpp_args = ['-D__BIONIC_NO_PAGE_SIZE_MACRO']
+          c_link_args = ['-Wl,-z,max-page-size=16384', '-Wl,-z,common-page-size=16384']
+          cpp_link_args = ['-Wl,-z,max-page-size=16384', '-Wl,-z,common-page-size=16384']
+          fortran_link_args = ['-Wl,-z,max-page-size=16384', '-Wl,-z,common-page-size=16384']
           EOF
 
           cat "$CROSS_FILE"
@@ -515,8 +549,8 @@ jobs:
             host:
               - python
               - numpy 2.5.3
-              - chaquopy-libgfortran 4.9
-              - chaquopy-openblas 0.2.20
+              - chaquopy-libgfortran ${LIBGFORTRAN_VERSION}
+              - chaquopy-openblas ${OPENBLAS_VERSION}
           EOF
 
           cd "$PYPI_DIR"
@@ -531,48 +565,63 @@ jobs:
 
           find "$PYPI_DIR/dist" -name "*scipy*android_*.whl" -ls
 
-      - name: Check Soname compatibility
+      - name: Verify 16KB alignment and SONAME
         if: success()
         run: |
           set -euo pipefail
           PYPI_DIR="$CHAQUOPY_ROOT/server/pypi"
           WHEEL=$(find "$PYPI_DIR/dist" -name "*scipy*android_*.whl" | head -1)
+          [ -n "$WHEEL" ] || { echo "::error::scipy wheel not found"; exit 1; }
+          echo "Analyzing: $WHEEL"
+
+          rm -rf /tmp/scipy-check
           mkdir -p /tmp/scipy-check
           unzip -q "$WHEEL" -d /tmp/scipy-check
-          find /tmp/scipy-check -name "*.so" -exec sh -c '
-            for so; do
-              echo "--- $so ---"
-              readelf -d "$so" | grep -E "NEEDED|SONAME" || true
-            done
-          ' _ {} \;
 
-      - name: Fix Soname if needed
-        if: success()
-        run: |
-          set -euo pipefail
-          PYPI_DIR="$CHAQUOPY_ROOT/server/pypi"
-          WHEEL=$(find "$PYPI_DIR/dist" -name "*scipy*android_*.whl" | head -1)
-          WORK_DIR=/tmp/scipy-fix
-          rm -rf "$WORK_DIR"
-          mkdir -p "$WORK_DIR"
-          unzip -q "$WHEEL" -d "$WORK_DIR"
+          echo "=== NEEDED / SONAME for key .so ==="
+          for so in \
+            $(find /tmp/scipy-check -name '_fblas*.so' | head -1) \
+            $(find /tmp/scipy-check -name '__odrpack*.so' | head -1) \
+            $(find /tmp/scipy-check -name 'libopenblas.so' | head -1) \
+            $(find /tmp/scipy-check -name 'libgfortran.so*' | head -1); do
+            [ -n "$so" ] && [ -f "$so" ] || continue
+            echo "--- $so ---"
+            readelf -dW "$so" | grep -E 'NEEDED|SONAME' || true
+          done
 
-          NEEDS_3=$(find "$WORK_DIR" -name "*.so" -exec sh -c '
-            readelf -d "$1" 2>/dev/null | grep -c "libgfortran.so.3" || true
-          ' _ {} \; | awk '{s+=$1} END{print s+0}')
+          echo "=== 16KB alignment check for ALL .so ==="
+          BAD=0
+          while IFS= read -r f; do
+            [ -f "$f" ] || continue
+            aligns=$(readelf -lW "$f" 2>/dev/null | awk '$1=="LOAD"{print $NF}' | sort -u | tr '\n' ' ' | sed 's/ $//')
+            if [ -z "$aligns" ]; then
+              echo "⚠️  ${f#/tmp/scipy-check/} readelf failed"
+              BAD=1
+            elif [ "$aligns" != "0x4000" ]; then
+              echo "❌ ${f#/tmp/scipy-check/} -> $aligns"
+              BAD=1
+            else
+              echo "✅ ${f#/tmp/scipy-check/} -> 0x4000 (16KB)"
+            fi
+          done < <(find /tmp/scipy-check -name '*.so' -type f | sort)
 
-          if [ "$NEEDS_3" -gt 0 ]; then
-            find "$WORK_DIR" -type d -name "lib" -exec sh -c '
-              for libdir; do
-                if [ -f "$libdir/libgfortran.so.5" ]; then
-                  ln -sf libgfortran.so.5 "$libdir/libgfortran.so.3"
-                fi
-              done
-            ' _ {} \;
-            cd "$WORK_DIR"
-            rm -f "$WHEEL"
-            zip -qr "$WHEEL" .
+          if [ "$BAD" -ne 0 ]; then
+            echo "::error::Some .so files are not 16KB aligned"
+            exit 1
           fi
+
+          echo "=== Check forbidden NEEDED (libgfortran.so.3 / libquadmath) ==="
+          if find /tmp/scipy-check -name '*.so' -type f -exec sh -c '
+            readelf -d "$1" 2>/dev/null | grep -E "NEEDED.*(libgfortran\.so\.3|libquadmath)"
+          ' _ {} \; | grep .; then
+            echo "::error::Found forbidden dependency"
+            exit 1
+          fi
+
+          echo "=== Ensure libopenblas.so & libgfortran.so.5 bundled ==="
+          find /tmp/scipy-check -name 'libopenblas.so' -o -name 'libgfortran.so.5' | sort
+
+          echo "✅ All SciPy .so files are 16KB aligned and SONAME clean"
 
       - name: Collect wheel
         if: success()
