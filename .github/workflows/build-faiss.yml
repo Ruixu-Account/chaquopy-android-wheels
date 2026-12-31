@@ -22,6 +22,18 @@ on:
 permissions:
   contents: write
 
+env:
+  OPENBLAS_VERSION: "0.3.29"
+  OPENBLAS_WHEEL: "chaquopy_openblas-0.3.29-0-py3-none-android_24_arm64_v8a.whl"
+  OPENBLAS_URL: "https://github.com/Ruixu-Account/chaquopy-android-wheels/releases/download/latest/chaquopy_openblas-0.3.29-0-py3-none-android_24_arm64_v8a.whl"
+
+  LIBGFORTRAN_VERSION: "13.2.0"
+  LIBGFORTRAN_WHEEL: "chaquopy_libgfortran-13.2.0-0-py3-none-android_24_arm64_v8a.whl"
+  LIBGFORTRAN_URL: "https://github.com/Ruixu-Account/chaquopy-android-wheels/releases/download/latest/chaquopy_libgfortran-13.2.0-0-py3-none-android_24_arm64_v8a.whl"
+
+  NUMPY_URL: "https://github.com/Ruixu-Account/chaquopy-android-wheels/releases/download/latest/numpy-2.5.3-0-cp312-cp312-android_24_arm64_v8a.whl"
+  NUMPY_FILENAME: "numpy-2.5.3-0-cp312-cp312-android_24_arm64_v8a.whl"
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -41,7 +53,7 @@ jobs:
       - name: Install system packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y wget unzip patchelf jq zip ninja-build swig
+          sudo apt-get install -y wget unzip patchelf jq zip ninja-build swig file binutils
 
       - name: Clone Chaquopy 17.0.0
         run: |
@@ -65,9 +77,19 @@ jobs:
         run: |
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;27.3.13750724" || true
 
+      - name: Install Cython into host Python
+        run: |
+          set -euo pipefail
+          HOST_PY=$(command -v python3.12)
+          echo "HOST_PY=$HOST_PY"
+          "$HOST_PY" --version
+          "$HOST_PY" -c "import sys, platform; print('sys.executable =', sys.executable); print('arch =', platform.machine()); print('ver =', sys.version)"
+          "$HOST_PY" -m pip install --quiet "cython>=3.1" "setuptools_scm[toml]>=8"
+
       - name: Patch Chaquopy build-wheel.py
         run: |
-          python3 - <<'PY'
+          python3.12 - <<'PY'
+          import sys
           p = "/opt/chaquopy/server/pypi/build-wheel.py"
           src = open(p).read()
 
@@ -86,32 +108,108 @@ jobs:
               raise SystemExit("patch2 not found")
           src = src.replace(old2, new2, 1)
 
+          host_py = sys.executable
+          host_py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+          print(f"[DBG] host_python = {host_py}")
+          print(f"[DBG] host_py_ver = {host_py_ver}")
+
           old3 = '            return self.builder.build("wheel", "dist")'
-          new3 = ('            py_include = f"{self.host_env}/chaquopy/include/python{self.python}"\n'
-                  '            py_lib = f"{self.host_env}/chaquopy/lib/libpython{self.python}.so"\n'
-                  '            return self.builder.build(\n'
-                  '                "wheel", "dist",\n'
-                  '                config_settings={\n'
-                  '                    "cmake.define.FAISS_ENABLE_GPU": "OFF",\n'
-                  '                    "cmake.define.FAISS_ENABLE_PYTHON": "ON",\n'
-                  '                    "cmake.define.FAISS_OPT_LEVEL": "generic",\n'
-                  '                    "cmake.define.BUILD_TESTING": "OFF",\n'
-                  '                    "cmake.define.BLA_VENDOR": "OpenBLAS",\n'
-                  '                    "cmake.define.Python_EXECUTABLE": "/opt/hostedtoolcache/Python/3.12.14/x64/bin/python3.12",\n'
-                  '                    "cmake.define.Python_INCLUDE_DIR": py_include,\n'
-                  '                    "cmake.define.Python_LIBRARY": py_lib,\n'
-                  '                }\n'
-                  '            )')
+          new3 = '''            py_include = f"{self.host_env}/chaquopy/include/python{self.python}"
+                      py_lib = f"{self.host_env}/chaquopy/lib/libpython{self.python}.so"
+                      import os, sys, platform
+                      host_python = sys.executable
+                      print(f"[DBG] host_python = {host_python}")
+                      print(f"[DBG] host_arch = {platform.machine()}")
+                      print(f"[DBG] host_pyver = {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
+
+                      link_flags = "-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
+
+                      return self.builder.build(
+                          "wheel", "dist",
+                          config_settings={
+                              "cmake.define.FAISS_ENABLE_GPU": "OFF",
+                              "cmake.define.FAISS_ENABLE_PYTHON": "ON",
+                              "cmake.define.FAISS_OPT_LEVEL": "generic",
+                              "cmake.define.BUILD_TESTING": "OFF",
+                              "cmake.define.BLA_VENDOR": "OpenBLAS",
+                              "cmake.define.Python_EXECUTABLE": host_python,
+                              "cmake.define.Python_INCLUDE_DIR": py_include,
+                              "cmake.define.Python_LIBRARY": py_lib,
+                              "cmake.define.Python3_NumPy_INCLUDE_DIR": "/opt/chaquopy/server/pypi/numpy-include/numpy/_core/include",
+                              "cmake.define.Python_NumPy_INCLUDE_DIRS": "/opt/chaquopy/server/pypi/numpy-include/numpy/_core/include",
+                              "cmake.define.CMAKE_SHARED_LINKER_FLAGS": link_flags,
+                              "cmake.define.CMAKE_MODULE_LINKER_FLAGS": link_flags,
+                              "cmake.define.CMAKE_EXE_LINKER_FLAGS": link_flags,
+                          }
+                      )'''
           if old3 not in src:
               raise SystemExit("patch3 not found")
           src = src.replace(old3, new3, 1)
 
+          old_creq = "    def check_requirements(self, filename, available_libs):"
+          if old_creq in src and "V32_PATCHELF_INJECTED" not in src:
+              inject_lines = [
+                  "    def check_requirements(self, filename, available_libs):",
+                  "        # V32_PATCHELF_INJECTED: normalize absolute NEEDED paths before checking",
+                  "        import subprocess as _sp",
+                  "        try:",
+                  "            _out = _sp.check_output(['readelf', '-d', filename], stderr=_sp.DEVNULL).decode('utf-8', 'replace')",
+                  "        except Exception:",
+                  "            _out = ''",
+                  "        for _l in _out.splitlines():",
+                  "            if 'NEEDED' not in _l or '[' not in _l or ']' not in _l:",
+                  "                continue",
+                  "            _lib = _l.split('[', 1)[1].split(']', 1)[0]",
+                  "            if '/' in _lib:",
+                  "                _base = _lib.rsplit('/', 1)[-1]",
+                  "                try:",
+                  "                    _sp.check_call(['patchelf', '--replace-needed', _lib, _base, filename])",
+                  "                    log(f'patchelf: {_lib} -> {_base} in {filename}')",
+                  "                except Exception as _e:",
+                  "                    log(f'Warning: patchelf failed: {_e}')",
+                  "        # === end V32 patch ===",
+              ]
+              new_creq = "\n".join(inject_lines)
+              src = src.replace(old_creq, new_creq, 1)
+              print("OK: V32 patchelf injected into check_requirements")
+
           open(p, "w").write(src)
-          print("=== 3 patches ok ===")
+          print("=== patches applied ===")
           PY
           grep -n "python_executable=" /opt/chaquopy/server/pypi/build-wheel.py
           grep -n "PYO3_CROSS_LIB_DIR" /opt/chaquopy/server/pypi/build-wheel.py
           grep -n "cmake.define.FAISS_ENABLE_GPU" /opt/chaquopy/server/pypi/build-wheel.py
+          grep -n "max-page-size=16384" /opt/chaquopy/server/pypi/build-wheel.py
+
+      - name: Patch Chaquopy compiler-wrapper.py (extend whitelist)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob
+          candidates = glob.glob("/opt/chaquopy/**/compiler-wrapper.py", recursive=True)
+          print(f"Found compiler-wrapper.py: {candidates}")
+          if not candidates:
+              raise SystemExit("FATAL: compiler-wrapper.py not found")
+          for p in candidates:
+              content = open(p).read()
+              if "PATCHED_BY_V22" in content:
+                  print(f"Already patched: {p}")
+                  continue
+              lines = content.split("\n")
+              found = False
+              for i, line in enumerate(lines):
+                  if line.strip().startswith("valid_dirs") and "abspath" in line:
+                      insert_at = i + 1
+                      lines.insert(insert_at, "# PATCHED_BY_V22: extend whitelist")
+                      lines.insert(insert_at + 1, "valid_dirs.append('/tmp')")
+                      lines.insert(insert_at + 2, "valid_dirs.append('/opt/hostedtoolcache')")
+                      lines.insert(insert_at + 3, "valid_dirs.append('/opt/chaquopy')")
+                      found = True
+                      break
+              if found:
+                  open(p, "w").write("\n".join(lines))
+                  print(f"OK: patched {p}")
+          PY
 
       - name: Download Android Python target
         run: |
@@ -153,25 +251,58 @@ jobs:
 
       - name: Download dependencies
         run: |
+          set -euo pipefail
           DIST_DIR="/opt/chaquopy/server/pypi/dist"
+          mkdir -p "$DIST_DIR/numpy" "$DIST_DIR/chaquopy-openblas" "$DIST_DIR/chaquopy-libgfortran" "$DIST_DIR/chaquopy-libcxx"
 
-          mkdir -p "$DIST_DIR/numpy"
-          wget -q "https://github.com/Ruixu-Account/chaquopy-android-wheels/releases/download/latest/numpy-2.5.3-0-cp312-cp312-android_24_arm64_v8a.whl" \
-            -O "$DIST_DIR/numpy/numpy-2.5.3-0-cp312-cp312-android_24_arm64_v8a.whl"
+          # NumPy 2.5.3
+          if [ ! -f "$DIST_DIR/numpy/${NUMPY_FILENAME}" ]; then
+            wget -q --tries=3 --timeout=300 "${NUMPY_URL}" -O "$DIST_DIR/numpy/${NUMPY_FILENAME}"
+          fi
 
-          mkdir -p "$DIST_DIR/chaquopy-openblas"
-          wget -q "https://chaquo.com/pypi-13.1/chaquopy-openblas/chaquopy_openblas-0.2.20-5-py3-none-android_21_arm64_v8a.whl" \
-            -O "$DIST_DIR/chaquopy-openblas/chaquopy_openblas-0.2.20-5-py3-none-android_21_arm64_v8a.whl"
+          # OpenBLAS 0.3.29 (16KB)
+          if [ ! -f "$DIST_DIR/chaquopy-openblas/${OPENBLAS_WHEEL}" ]; then
+            wget -q --tries=3 --timeout=300 "${OPENBLAS_URL}" -O "$DIST_DIR/chaquopy-openblas/${OPENBLAS_WHEEL}"
+          fi
 
-          mkdir -p "$DIST_DIR/chaquopy-libcxx"
-          wget -q "https://chaquo.com/pypi-13.1/chaquopy-libcxx/chaquopy_libcxx-180000-0-py3-none-android_24_arm64_v8a.whl" \
+          # libgfortran 13.2.0 (被 OpenBLAS 的 Requires-Dist 拉过来，必须本地有)
+          if [ ! -f "$DIST_DIR/chaquopy-libgfortran/${LIBGFORTRAN_WHEEL}" ]; then
+            wget -q --tries=3 --timeout=300 "${LIBGFORTRAN_URL}" -O "$DIST_DIR/chaquopy-libgfortran/${LIBGFORTRAN_WHEEL}"
+          fi
+
+          # libcxx
+          wget -q --tries=3 --timeout=300 \
+            "https://chaquo.com/pypi-13.1/chaquopy-libcxx/chaquopy_libcxx-180000-0-py3-none-android_24_arm64_v8a.whl" \
             -O "$DIST_DIR/chaquopy-libcxx/chaquopy_libcxx-180000-0-py3-none-android_24_arm64_v8a.whl"
+
+          # 解压 NumPy 头文件给 FAISS CMake 用
+          NUMPY_INC=/opt/chaquopy/server/pypi/numpy-include
+          rm -rf "$NUMPY_INC"
+          mkdir -p "$NUMPY_INC"
+          unzip -q "$DIST_DIR/numpy/${NUMPY_FILENAME}" -d "$NUMPY_INC"
+          ls -la "$NUMPY_INC/numpy/_core/include/" || { echo "NumPy include dir missing"; exit 1; }
 
           echo "=== dist 目录 ==="
           find "$DIST_DIR" -name "*.whl" -exec ls -la {} \;
 
+          echo "=== sanity check OpenBLAS 16KB ==="
+          rm -rf /tmp/ob-check
+          mkdir -p /tmp/ob-check
+          unzip -q "$DIST_DIR/chaquopy-openblas/${OPENBLAS_WHEEL}" -d /tmp/ob-check
+          for f in $(find /tmp/ob-check -name 'libopenblas.so' || true); do
+            echo "--- $f ---"
+            readelf -dW "$f" | grep -E 'NEEDED|SONAME' || true
+            ALIGNS=$(readelf -lW "$f" | awk '$1=="LOAD"{print $NF}' | sort -u)
+            echo "LOAD Align: $ALIGNS"
+            if echo "$ALIGNS" | grep -qv '^0x4000$'; then
+              echo "::error::OpenBLAS not 16KB aligned: $f"
+              exit 1
+            fi
+          done
+
       - name: Clone and patch faiss source
         run: |
+          set -euo pipefail
           cd /tmp
           rm -rf faiss-src
           git clone --depth 1 --branch v${{ inputs.faiss_version }} \
@@ -181,7 +312,7 @@ jobs:
           echo "=== original license line ==="
           grep -n "^license" pyproject.toml || echo "(none)"
 
-          python3 - <<'PY'
+          python3.12 - <<'PY'
           import re
           path = "pyproject.toml"
           with open(path) as f:
@@ -204,7 +335,7 @@ jobs:
           echo "=== BEFORE: find_package(Python) ==="
           grep -n "find_package(Python\|Python_NumPy" faiss/python/CMakeLists.txt || echo "(not found)"
 
-          python3 - <<'PY'
+          python3.12 - <<'PY'
           import re
           path = "faiss/python/CMakeLists.txt"
           with open(path) as f:
@@ -216,18 +347,13 @@ jobs:
           )
           matches = pattern.findall(content)
           print(f"FOUND {len(matches)} find_package(Python) statements")
-          for m in matches:
-              print(f"  {m!r}")
 
           if not matches:
               raise SystemExit("FATAL: no find_package(Python) found")
 
           replacement = (
               'find_package(Python REQUIRED COMPONENTS Development.Module)\n'
-              'get_filename_component(_py_inc_parent "${Python_INCLUDE_DIRS}" DIRECTORY)\n'
-              'get_filename_component(_py_chaquopy "${_py_inc_parent}" DIRECTORY)\n'
-              'get_filename_component(_host_env "${_py_chaquopy}" DIRECTORY)\n'
-              'set(Python_NumPy_INCLUDE_DIRS "${_host_env}/numpy/_core/include")\n'
+              'set(Python_NumPy_INCLUDE_DIRS "/opt/chaquopy/server/pypi/numpy-include/numpy/_core/include")\n'
               'message(STATUS "Chaquopy: Python_INCLUDE_DIRS = ${Python_INCLUDE_DIRS}")\n'
               'message(STATUS "Chaquopy: Python_NumPy_INCLUDE_DIRS = ${Python_NumPy_INCLUDE_DIRS}")\n'
               'if(NOT EXISTS "${Python_NumPy_INCLUDE_DIRS}")\n'
@@ -258,7 +384,7 @@ jobs:
           rm -rf "$RECIPE"
           mkdir -p "$RECIPE"
 
-          cat > "$RECIPE/meta.yaml" <<'EOF'
+          cat > "$RECIPE/meta.yaml" <<EOF
           package:
             name: faiss-cpu
             version: "${{ inputs.faiss_version }}"
@@ -275,7 +401,7 @@ jobs:
             host:
               - python
               - numpy 2.5.3
-              - chaquopy-openblas 0.2.20
+              - chaquopy-openblas ${OPENBLAS_VERSION}
               - chaquopy-libcxx 180000
           EOF
 
@@ -284,13 +410,85 @@ jobs:
 
       - name: Build faiss
         run: |
+          set -euo pipefail
           cd /opt/chaquopy/server/pypi
+          set +e
           python build-wheel.py \
             --python ${{ inputs.python }} \
             --abi arm64-v8a \
             /opt/chaquopy/server/pypi/packages/astrbot-faiss-cpu 2>&1 | tee /tmp/build-faiss.log
-          echo "=== last 80 lines ==="
-          tail -80 /tmp/build-faiss.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          echo "=== last 120 lines ==="
+          tail -120 /tmp/build-faiss.log
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::faiss build failed"
+            exit 1
+          fi
+
+      - name: Verify 16KB alignment and NEEDED
+        if: success()
+        run: |
+          set -euo pipefail
+          DIST_DIR="/opt/chaquopy/server/pypi/dist/faiss-cpu"
+          WHEEL=$(find "$DIST_DIR" -name "*android_*.whl" | head -1)
+          [ -n "$WHEEL" ] || { echo "::error::faiss wheel not found"; exit 1; }
+          echo "Analyzing: $WHEEL"
+
+          rm -rf /tmp/faiss-check
+          mkdir -p /tmp/faiss-check
+          unzip -q "$WHEEL" -d /tmp/faiss-check
+
+          echo "=== key .so NEEDED / SONAME ==="
+          for so in \
+            $(find /tmp/faiss-check -name 'libfaiss.so' | head -1) \
+            $(find /tmp/faiss-check -name '_swigfaiss*.so' | head -1) \
+            $(find /tmp/faiss-check -name 'libopenblas.so' | head -1) \
+            $(find /tmp/faiss-check -name 'libgfortran.so*' | head -1); do
+            [ -n "$so" ] && [ -f "$so" ] || continue
+            echo "--- $so ---"
+            readelf -dW "$so" | grep -E 'NEEDED|SONAME' || true
+          done
+
+          echo "=== 16KB alignment check for ALL .so ==="
+          BAD=0
+          while IFS= read -r f; do
+            [ -f "$f" ] || continue
+            aligns=$(readelf -lW "$f" 2>/dev/null | awk '$1=="LOAD"{print $NF}' | sort -u | tr '\n' ' ' | sed 's/ $//')
+            if [ -z "$aligns" ]; then
+              echo "⚠️  ${f#/tmp/faiss-check/} readelf failed"
+              BAD=1
+            elif [ "$aligns" != "0x4000" ]; then
+              echo "❌ ${f#/tmp/faiss-check/} -> $aligns"
+              BAD=1
+            else
+              echo "✅ ${f#/tmp/faiss-check/} -> 0x4000 (16KB)"
+            fi
+          done < <(find /tmp/faiss-check -name '*.so' -type f | sort)
+
+          if [ "$BAD" -ne 0 ]; then
+            echo "::error::Some faiss .so files are not 16KB aligned"
+            exit 1
+          fi
+
+          echo "=== Check forbidden NEEDED (libgfortran.so.3 / libquadmath) ==="
+          if find /tmp/faiss-check -name '*.so' -type f -exec sh -c '
+            readelf -d "$1" 2>/dev/null | grep -E "NEEDED.*(libgfortran\.so\.3|libquadmath)"
+          ' _ {} \; | grep .; then
+            echo "::error::Found forbidden dependency"
+            exit 1
+          fi
+
+          echo "=== Verify libgfortran.so.5 got pulled via Requires-Dist ==="
+          GF=$(find /tmp/faiss-check -name 'libgfortran.so.5' | head -1 || true)
+          if [ -z "$GF" ]; then
+            echo "WARN: libgfortran.so.5 not bundled in faiss wheel (expected if OpenBLAS Requires-Dist was not resolved into bundle)"
+            echo "      Check OpenBLAS wheel METADATA has Requires-Dist: chaquopy-libgfortran"
+          else
+            echo "✅ libgfortran.so.5 bundled: $GF"
+          fi
+
+          echo "✅ faiss .so files are 16KB aligned"
 
       - name: List built wheels
         if: always()
