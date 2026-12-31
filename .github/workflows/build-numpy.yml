@@ -232,8 +232,8 @@ jobs:
               - pkgconfig 1.5.5
             host:
               - python
-              - chaquopy-libgfortran 13.2.0
-              - chaquopy-openblas 0.3.29
+              - chaquopy-libgfortran >=13.2.0
+              - chaquopy-openblas >=0.3.29
           EOF
 
           echo "=== meta.yaml ==="
