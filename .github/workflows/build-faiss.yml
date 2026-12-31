@@ -24,7 +24,7 @@ permissions:
 
 env:
   OPENBLAS_VERSION: "0.3.29"
-  OPENBLAS_WHEEL: "chaquopy_openblas-0.3.29-0-py3-none-android_24_arm64_v8a.whl"
+  OPENBLAS_WHEEL: "chaquopy_openblas-0.3.34-0-py3-none-android_24_arm64_v8a.whl"
   OPENBLAS_URL: "https://github.com/Ruixu-Account/chaquopy-android-wheels/releases/download/latest/chaquopy_openblas-0.3.29-0-py3-none-android_24_arm64_v8a.whl"
 
   LIBGFORTRAN_VERSION: "13.2.0"
@@ -260,7 +260,7 @@ jobs:
             wget -q --tries=3 --timeout=300 "${NUMPY_URL}" -O "$DIST_DIR/numpy/${NUMPY_FILENAME}"
           fi
 
-          # OpenBLAS 0.3.29 (16KB)
+          # OpenBLAS 0.3.34 (16KB)
           if [ ! -f "$DIST_DIR/chaquopy-openblas/${OPENBLAS_WHEEL}" ]; then
             wget -q --tries=3 --timeout=300 "${OPENBLAS_URL}" -O "$DIST_DIR/chaquopy-openblas/${OPENBLAS_WHEEL}"
           fi
@@ -400,8 +400,8 @@ jobs:
               - numpy 2.5.3
             host:
               - python
-              - numpy 2.5.3
-              - chaquopy-openblas ${OPENBLAS_VERSION}
+              - numpy >=2.5.3
+              - chaquopy-openblas >=${OPENBLAS_VERSION}
               - chaquopy-libcxx 180000
           EOF
 
