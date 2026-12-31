@@ -217,7 +217,7 @@ jobs:
           rm -rf "$RECIPE"
           mkdir -p "$RECIPE"
 
-          cat > "$RECIPE/meta.yaml" <<'EOF'
+          cat > "$RECIPE/meta.yaml" <<EOF
           package:
             name: numpy
             version: "${{ inputs.numpy_version }}"
