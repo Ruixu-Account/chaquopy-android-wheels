@@ -31,6 +31,7 @@ env:
   LIBGFORTRAN_WHEEL: "chaquopy_libgfortran-13.2.0-0-py3-none-android_24_arm64_v8a.whl"
   LIBGFORTRAN_URL: "https://github.com/Ruixu-Account/chaquopy-android-wheels/releases/download/latest/chaquopy_libgfortran-13.2.0-0-py3-none-android_24_arm64_v8a.whl"
 
+  NUMPY_VERSION: "2.5.3"
   NUMPY_URL: "https://github.com/Ruixu-Account/chaquopy-android-wheels/releases/download/latest/numpy-2.5.3-0-cp312-cp312-android_24_arm64_v8a.whl"
   NUMPY_FILENAME: "numpy-2.5.3-0-cp312-cp312-android_24_arm64_v8a.whl"
 
@@ -400,8 +401,8 @@ jobs:
               - numpy 2.5.3
             host:
               - python
-              - numpy >=2.5.3
-              - chaquopy-openblas >=${OPENBLAS_VERSION}
+              - numpy ${NUMPY_VERSION}
+              - chaquopy-openblas ${OPENBLAS_VERSION}
               - chaquopy-libcxx 180000
           EOF
 
