@@ -13,6 +13,7 @@ env:
   OPENBLAS_BUILD: '0'
   GFORTRAN_PREFIX: /opt/gfortran-toolchain
   GFORTRAN_URL: https://github.com/Ruixu-Account/chaquopy-android-wheels/releases/download/toolchain-gfortran/gfortran-arm64-shared.tar.gz
+  LIBGFORTRAN_REQUIRE: '13.2.0'
 
 jobs:
   build:
@@ -221,22 +222,26 @@ jobs:
           version = os.environ["OPENBLAS_VERSION"]
           build = os.environ["OPENBLAS_BUILD"]
           api = os.environ["API_LEVEL"]
+          libgfortran_req = os.environ["LIBGFORTRAN_REQUIRE"]
 
           name = "chaquopy_openblas"
           dist_info = f"{name}-{version}.dist-info"
           wheel_name = f"{name}-{version}-{build}-py3-none-android_{api}_arm64_v8a.whl"
           wheel_path = pathlib.Path("/tmp") / wheel_name
 
-          metadata = f"""Metadata-Version: 2.1
-          Name: chaquopy-openblas
-          Version: {version}
-          Summary: OpenBLAS for Android arm64-v8a (16 KB aligned)
-          """
-          wheel_meta = f"""Wheel-Version: 1.0
-          Generator: custom-openblas
-          Root-Is-Purelib: false
-          Tag: py3-none-android_{api}_arm64_v8a
-          """
+          metadata = (
+              f"Metadata-Version: 2.1\n"
+              f"Name: chaquopy-openblas\n"
+              f"Version: {version}\n"
+              f"Summary: OpenBLAS for Android arm64-v8a (16 KB aligned)\n"
+              f"Requires-Dist: chaquopy-libgfortran (=={libgfortran_req})\n"
+          )
+          wheel_meta = (
+              f"Wheel-Version: 1.0\n"
+              f"Generator: custom-openblas\n"
+              f"Root-Is-Purelib: false\n"
+              f"Tag: py3-none-android_{api}_arm64_v8a\n"
+          )
 
           dist_dir = root / dist_info
           dist_dir.mkdir(parents=True, exist_ok=True)
@@ -262,6 +267,8 @@ jobs:
                       zf.write(p, p.relative_to(root).as_posix())
 
           print(f"Built: {wheel_path}")
+          print("=== METADATA ===")
+          print(metadata)
           with zipfile.ZipFile(wheel_path) as zf:
               for info in zf.infolist():
                   print(f"  {info.filename}  ({info.file_size} bytes)")
@@ -283,6 +290,14 @@ jobs:
           assert any(n.endswith(".dist-info/WHEEL") for n in names)
           assert any(n.endswith(".dist-info/RECORD") for n in names)
           assert not any("libgfortran" in n for n in names), "should not bundle libgfortran"
+
+          # 验证 METADATA 里有 Requires-Dist
+          meta_name = [n for n in names if n.endswith(".dist-info/METADATA")][0]
+          with zipfile.ZipFile("$WHEEL") as zf:
+              meta = zf.read(meta_name).decode()
+          assert "Requires-Dist: chaquopy-libgfortran" in meta, "missing Requires-Dist in METADATA"
+          print("=== METADATA check OK ===")
+          print(meta)
           print("wheel structure OK")
           PY
 
